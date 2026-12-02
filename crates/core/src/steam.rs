@@ -12,7 +12,7 @@ use tempfile::Builder;
 use crate::error::{Result, SaveManagerError};
 use crate::paths::AppPaths;
 
-const STEAM_USER_AGENT: &str = "save-manager/0.1";
+const STEAM_USER_AGENT: &str = "meosave-manager/0.1";
 const MAX_COVER_WIDTH: u32 = 460;
 
 #[derive(Debug, Clone)]

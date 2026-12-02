@@ -5,8 +5,8 @@ use directories::BaseDirs;
 
 use crate::error::{Result, SaveManagerError};
 
-pub const APP_NAME: &str = "save-manager";
-pub const CLI_BIN_NAME: &str = "save-manager-cli";
+pub const APP_NAME: &str = "meosave-manager";
+pub const CLI_BIN_NAME: &str = "meosave-manager-cli";
 
 /// Resolved XDG-compliant paths for Save Manager.
 /// Never hardcodes `/usr`, `/opt`, or `/etc`.
@@ -81,11 +81,11 @@ impl AppPaths {
     }
 
     pub fn systemd_service_file(&self) -> PathBuf {
-        self.systemd_user_dir.join("save-manager.service")
+        self.systemd_user_dir.join("meosave-manager.service")
     }
 
     pub fn systemd_timer_file(&self) -> PathBuf {
-        self.systemd_user_dir.join("save-manager.timer")
+        self.systemd_user_dir.join("meosave-manager.timer")
     }
 
     /// Resolve CLI binary path for `systemd` `ExecStart`:

@@ -1,4 +1,4 @@
-use save_manager_core::Language;
+use meosave_manager_core::Language;
 
 /// Lightweight bilingual string lookup (Vietnamese & English).
 /// Switching `Language` takes effect immediately on the next frame.
@@ -168,8 +168,8 @@ impl T {
     }
     pub fn detail_safe_restore_note(self) -> &'static str {
         self.pick(
-            "Safe Restore: Tự động tạo bản snapshot an toàn tại safety-snapshots/ trước khi ghi đè file save hiện tại.",
-            "Safe Restore: Automatically snapshots your current save into safety-snapshots/ before overwriting.",
+            "An toàn: App tự động lưu lại bản hiện tại trước khi khôi phục.",
+            "Safe Restore: Your current save is backed up automatically before restoring.",
         )
     }
     pub fn detail_no_backups(self) -> &'static str {
@@ -218,8 +218,8 @@ impl T {
     }
     pub fn vault_config_desc(self) -> &'static str {
         self.pick(
-            "Thông tin đăng nhập được lưu tại ~/.config/save-manager/config.json với quyền 0600. Dùng thuần rustls (Zero OpenSSL).",
-            "Credentials are stored in ~/.config/save-manager/config.json with strict 0600 permissions. Pure rustls (Zero OpenSSL).",
+            "Thông tin đăng nhập được lưu tại ~/.config/meosave-manager/config.json với quyền 0600. Dùng thuần rustls (Zero OpenSSL).",
+            "Credentials are stored in ~/.config/meosave-manager/config.json with strict 0600 permissions. Pure rustls (Zero OpenSSL).",
         )
     }
     pub fn vault_provider(self) -> &'static str {
@@ -260,6 +260,124 @@ impl T {
     }
     pub fn btn_discover_vault(self) -> &'static str {
         self.pick("Quét Vault trên Cloud", "Discover Vaults")
+    }
+    pub fn gh_simple_title(self) -> &'static str {
+        self.pick("Đồng bộ đám mây (GitHub Miễn phí)", "Cloud Sync (Free GitHub)")
+    }
+    pub fn gh_simple_desc(self) -> &'static str {
+        self.pick(
+            "Đăng nhập tài khoản GitHub để lưu trữ save game miễn phí (~1 GB) và đồng bộ giữa nhiều máy.",
+            "Sign in with GitHub for free private cloud storage (~1 GB) and multi-device sync.",
+        )
+    }
+    pub fn btn_login_github(self) -> &'static str {
+        self.pick("Đăng nhập bằng GitHub", "Sign in with GitHub")
+    }
+    pub fn gh_enter_code_hint(self) -> &'static str {
+        self.pick(
+            "Nhập mã bên dưới vào trang GitHub vừa mở rồi bấm Authorize:",
+            "Enter the code below on the GitHub page and click Authorize:",
+        )
+    }
+    pub fn btn_open_github_page(self) -> &'static str {
+        self.pick("Mở trang xác nhận GitHub", "Open GitHub Verification")
+    }
+    pub fn btn_copy_code(self) -> &'static str {
+        self.pick("Sao chép mã", "Copy Code")
+    }
+    pub fn btn_load_from_cloud(self) -> &'static str {
+        self.pick("Tải game từ máy cũ", "Load Games from Cloud")
+    }
+    pub fn btn_disconnect_cloud(self) -> &'static str {
+        self.pick("Ngắt kết nối", "Disconnect")
+    }
+    pub fn dev_mode_hint_cloud(self) -> &'static str {
+        self.pick(
+            "Muốn dùng Cloudflare R2, Backblaze B2, Koofr hoặc nhập API Key thủ công? Bật Chế độ Nâng cao trong Cài đặt.",
+            "Need Cloudflare R2, Backblaze B2, Koofr, or manual tokens? Enable Developer Mode in Settings.",
+        )
+    }
+    pub fn settings_dev_mode_label(self) -> &'static str {
+        self.pick("Chế độ Nâng cao (Developer Mode)", "Developer Mode (Advanced)")
+    }
+    pub fn settings_dev_mode_desc(self) -> &'static str {
+        self.pick(
+            "Hiện cấu hình R2/B2/WebDAV, chi tiết kỹ thuật, RAM/Disk Metrics và Ignore patterns.",
+            "Show R2/B2/WebDAV config, technical guides, RAM/Disk metrics, and ignore patterns.",
+        )
+    }
+    pub fn settings_gh_client_id(self) -> &'static str {
+        self.pick("GitHub OAuth Client ID", "GitHub OAuth Client ID")
+    }
+    pub fn schedule_simple_desc(self) -> &'static str {
+        self.pick(
+            "Tự động sao lưu định kỳ theo lịch đã chọn, không tốn RAM khi đóng ứng dụng.",
+            "Automatically backs up on schedule with zero background RAM when closed.",
+        )
+    }
+
+    pub fn token_section_title(self) -> &'static str {
+        self.pick(
+            "Portable Setup Token — Xuất / Nhập cấu hình nhanh",
+            "Portable Setup Token — Quick Config Export / Import",
+        )
+    }
+    pub fn token_section_desc(self) -> &'static str {
+        self.pick(
+            "Tạo 1 chuỗi token gọn (SMCFG1) chứa Cloud Vault, cài đặt và danh sách game (unlinked) để chuyển sang máy mới offline trong 5 giây.",
+            "Generate a compact portable token (SMCFG1) containing Cloud Vault, settings, and optional game list (unlinked) for 5-second offline setup on a new machine.",
+        )
+    }
+    pub fn token_export_title(self) -> &'static str {
+        self.pick("Xuất Setup Token", "Export Setup Token")
+    }
+    pub fn token_import_title(self) -> &'static str {
+        self.pick("Nhập Setup Token (Máy mới)", "Import Setup Token (New Machine)")
+    }
+    pub fn token_opt_vault(self) -> &'static str {
+        self.pick("Cloud Vault & Credentials", "Cloud Vault & Credentials")
+    }
+    pub fn token_opt_vault_pass(self) -> &'static str {
+        self.pick("Mật khẩu giải mã Vault (Vault Passphrase)", "Vault Encryption Passphrase")
+    }
+    pub fn token_opt_settings(self) -> &'static str {
+        self.pick("Cài đặt ứng dụng (App Settings)", "App Settings")
+    }
+    pub fn token_opt_games(self) -> &'static str {
+        self.pick("Danh sách Game (metadata, trạng thái unlinked)", "Game List Metadata (unlinked)")
+    }
+    pub fn token_encrypt_check(self) -> &'static str {
+        self.pick(
+            "Mã hóa Token bằng Master Passphrase (Khuyên dùng)",
+            "Encrypt Token with Master Passphrase (Recommended)",
+        )
+    }
+    pub fn token_unencrypted_warn(self) -> &'static str {
+        self.pick(
+            "Cảnh báo: Token không mã hóa có thể đọc ngược API Key/Token. Chỉ lưu vào Password Manager an toàn (Bitwarden/KeePassXC).",
+            "Warning: Unencrypted tokens expose API keys to anyone who sees the string. Store only in a secure Password Manager.",
+        )
+    }
+    pub fn token_master_pass(self) -> &'static str {
+        self.pick("Master Passphrase", "Master Passphrase")
+    }
+    pub fn btn_generate_token(self) -> &'static str {
+        self.pick("Tạo Token", "Generate Token")
+    }
+    pub fn btn_copy_token(self) -> &'static str {
+        self.pick("Sao chép Token", "Copy Token")
+    }
+    pub fn btn_preview_token(self) -> &'static str {
+        self.pick("Giải mã & Xem trước", "Decode & Preview")
+    }
+    pub fn btn_apply_token(self) -> &'static str {
+        self.pick("Áp dụng cấu hình", "Apply Configuration")
+    }
+    pub fn token_mode_merge(self) -> &'static str {
+        self.pick("Gộp (Merge — giữ game hiện có)", "Merge (keep existing linked games)")
+    }
+    pub fn token_mode_overwrite(self) -> &'static str {
+        self.pick("Ghi đè (Overwrite)", "Overwrite")
     }
 
     pub fn schedule_title(self) -> &'static str {

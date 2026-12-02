@@ -1,16 +1,16 @@
 [package]
-name = "save-manager-cli"
+name = "meosave-manager-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI frontend for Save Manager"
+description = "CLI frontend for meosave-manager"
 
 [[bin]]
-name = "save-manager-cli"
+name = "meosave-manager-cli"
 path = "src/main.rs"
 
 [dependencies]
-save-manager-core.workspace = true
+meosave-manager-core.workspace = true
 clap.workspace = true
 tokio.workspace = true
 chrono.workspace = true

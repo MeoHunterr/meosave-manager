@@ -5,8 +5,8 @@ use std::process::Command;
 use crate::error::{Result, SaveManagerError};
 use crate::paths::AppPaths;
 
-pub const SERVICE_UNIT_NAME: &str = "save-manager.service";
-pub const TIMER_UNIT_NAME: &str = "save-manager.timer";
+pub const SERVICE_UNIT_NAME: &str = "meosave-manager.service";
+pub const TIMER_UNIT_NAME: &str = "meosave-manager.timer";
 
 #[derive(Debug, Clone)]
 pub struct GeneratedUnits {
@@ -49,14 +49,14 @@ pub fn generate_service_unit_with_mode(exec_binary: &Path, via_appimage: bool) -
     };
 
     let args = if via_appimage {
-        "cli backup --all --sync"
+        "cli backup --scheduled"
     } else {
-        "backup --all --sync"
+        "backup --scheduled"
     };
 
     Ok(format!(
         "[Unit]\n\
-         Description=Save Manager Automatic Game Save Backup\n\
+         Description=meosave-manager Automatic Game Save Backup\n\
          After=network-online.target\n\
          \n\
          [Service]\n\
@@ -75,7 +75,7 @@ pub fn generate_timer_unit(hours: u32) -> Result<String> {
 
     Ok(format!(
         "[Unit]\n\
-         Description=Save Manager Periodic Game Save Backup Timer\n\
+         Description=meosave-manager Periodic Game Save Backup Timer\n\
          \n\
          [Timer]\n\
          OnBootSec=10min\n\

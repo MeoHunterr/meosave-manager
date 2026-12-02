@@ -8,7 +8,41 @@ use crate::error::{Result, SaveManagerError};
 use crate::storage::{CloudStorage, normalize_remote_path};
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
-const USER_AGENT: &str = "save-manager/0.1";
+const USER_AGENT: &str = "meosave-manager/0.1";
+/// GitHub recommended soft size limit per repository (1,024 MiB = 1 GiB).
+pub const GITHUB_RECOMMENDED_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubQuotaInfo {
+    pub repo_full_name: String,
+    pub used_bytes: u64,
+    pub recommended_limit_bytes: u64,
+}
+
+impl GitHubQuotaInfo {
+    pub fn remaining_bytes(&self) -> u64 {
+        self.recommended_limit_bytes.saturating_sub(self.used_bytes)
+    }
+
+    pub fn used_mb(&self) -> f64 {
+        self.used_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn remaining_mb(&self) -> f64 {
+        self.remaining_bytes() as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn limit_mb(&self) -> f64 {
+        self.recommended_limit_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn usage_ratio(&self) -> f32 {
+        if self.recommended_limit_bytes == 0 {
+            return 0.0;
+        }
+        (self.used_bytes as f64 / self.recommended_limit_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+}
 
 /// GitHub Private Repository backend powered by `reqwest` (`rustls`) and GitHub Contents / Git Data APIs.
 /// Uses `Accept: application/vnd.github.raw` on downloads to support save archives up to 100 MB
@@ -130,6 +164,73 @@ impl GitHubStorage {
             .map_err(|e| SaveManagerError::Cloud(format!("Failed reading blob bytes: {e}")))?;
         Ok(bytes.to_vec())
     }
+
+    /// Query GitHub repository storage usage against the 1 GB soft limit.
+    /// Combines `GET /repos/{owner}/{repo}` (`size` in KiB) with the live recursive Git tree blob sum
+    /// so newly pushed saves are reflected immediately without waiting for GitHub's cached repo size.
+    pub async fn fetch_repo_quota(&self) -> Result<GitHubQuotaInfo> {
+        let url = format!("{}/repos/{}/{}", self.api_base, self.owner, self.repo);
+        let resp = self
+            .client
+            .get(&url)
+            .header(header::AUTHORIZATION, self.auth_header())
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|e| SaveManagerError::Cloud(format!("GitHub quota lookup failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(SaveManagerError::Cloud(format!(
+                "GitHub quota lookup failed ({status}): {text}"
+            )));
+        }
+
+        let info: GitHubRepoInfo = resp
+            .json()
+            .await
+            .map_err(|e| SaveManagerError::Cloud(format!("Invalid GitHub repo JSON: {e}")))?;
+
+        let repo_meta_bytes = info.size.unwrap_or(0).saturating_mul(1024);
+        let live_tree_bytes = self.fetch_live_tree_bytes().await.unwrap_or(0);
+        let used_bytes = repo_meta_bytes.max(live_tree_bytes);
+
+        Ok(GitHubQuotaInfo {
+            repo_full_name: format!("{}/{}", self.owner, self.repo),
+            used_bytes,
+            recommended_limit_bytes: GITHUB_RECOMMENDED_LIMIT_BYTES,
+        })
+    }
+
+    async fn fetch_live_tree_bytes(&self) -> Option<u64> {
+        let url = format!(
+            "{}/repos/{}/{}/git/trees/{}?recursive=1",
+            self.api_base, self.owner, self.repo, self.branch
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .header(header::AUTHORIZATION, self.auth_header())
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .ok()?;
+
+        if !resp.status().is_success() {
+            return None;
+        }
+        let tree: GitHubTreeResponse = resp.json().await.ok()?;
+        let total = tree
+            .tree
+            .into_iter()
+            .filter(|e| e.entry_type == "blob")
+            .filter_map(|e| e.size)
+            .fold(0u64, u64::saturating_add);
+        Some(total)
+    }
 }
 
 #[derive(Deserialize)]
@@ -163,10 +264,14 @@ struct GitHubTreeEntry {
     path: String,
     #[serde(rename = "type")]
     entry_type: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct GitHubRepoInfo {
+    #[serde(default)]
+    size: Option<u64>,
     permissions: Option<GitHubRepoPermissions>,
 }
 
@@ -183,7 +288,7 @@ impl CloudStorage for GitHubStorage {
         let encoded = BASE64_STANDARD.encode(&data);
 
         let body = GitHubPutBody {
-            message: format!("save-manager: update {key}"),
+            message: format!("meosave-manager: update {key}"),
             content: encoded,
             branch: &self.branch,
             sha: existing_sha,
@@ -261,7 +366,7 @@ impl CloudStorage for GitHubStorage {
         };
 
         let body = GitHubDeleteBody {
-            message: format!("save-manager: delete {key}"),
+            message: format!("meosave-manager: delete {key}"),
             sha,
             branch: &self.branch,
         };

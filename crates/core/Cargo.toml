@@ -1,9 +1,9 @@
 [package]
-name = "save-manager-core"
+name = "meosave-manager-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Core backup, deduplication, encryption, cloud vault sync, and systemd scheduling library for Save Manager"
+description = "Core backup, deduplication, encryption, cloud vault sync, and systemd scheduling library for meosave-manager"
 
 [dependencies]
 tokio.workspace = true

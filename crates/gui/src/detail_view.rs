@@ -6,7 +6,7 @@ use eframe::egui::{
     Vec2,
 };
 use egui_phosphor::regular as icons;
-use save_manager_core::{GameSummary, Language, VaultManifest};
+use meosave_manager_core::{GameSummary, Language, VaultManifest};
 
 use crate::cover_cache::CoverCache;
 use crate::i18n::T;
@@ -40,6 +40,7 @@ pub fn render_game_detail_page(
     cover_cache: &mut CoverCache,
     is_busy: bool,
     auto_fetch_steam_covers: bool,
+    developer_mode: bool,
     lang: Language,
 ) -> DetailViewActions {
     let t = T(lang);
@@ -129,7 +130,15 @@ pub fn render_game_detail_page(
 
             match page.sub_tab {
                 GameDetailSubTab::Backups => {
-                    render_backups_subtab(ui, summary, page, is_busy, t, &mut actions);
+                    render_backups_subtab(
+                        ui,
+                        summary,
+                        page,
+                        is_busy,
+                        developer_mode,
+                        t,
+                        &mut actions,
+                    );
                 }
                 GameDetailSubTab::Settings => {
                     render_game_settings_subtab(
@@ -138,6 +147,7 @@ pub fn render_game_detail_page(
                         page,
                         is_busy,
                         auto_fetch_steam_covers,
+                        developer_mode,
                         t,
                         &mut actions,
                     );
@@ -153,6 +163,7 @@ fn render_backups_subtab(
     summary: &GameSummary,
     page: &GameDetailPageState,
     is_busy: bool,
+    developer_mode: bool,
     t: T,
     actions: &mut DetailViewActions,
 ) {
@@ -300,16 +311,16 @@ fn render_backups_subtab(
                             }
                         });
 
-                        let short_hash = if v.hash.is_empty() {
-                            "-".to_string()
+                        let meta_line = if developer_mode && !v.hash.is_empty() {
+                            format!(
+                                "{}  •  #{}",
+                                format_bytes(v.size_bytes),
+                                &v.hash[..10.min(v.hash.len())]
+                            )
                         } else {
-                            format!("#{}", &v.hash[..10.min(v.hash.len())])
+                            format_bytes(v.size_bytes)
                         };
-                        ui.label(
-                            RichText::new(format!("{}  •  {short_hash}", format_bytes(v.size_bytes)))
-                                .small()
-                                .color(TEXT_MUTED),
-                        );
+                        ui.label(RichText::new(meta_line).small().color(TEXT_MUTED));
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -352,12 +363,14 @@ fn render_backups_subtab(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_game_settings_subtab(
     ui: &mut egui::Ui,
     summary: &GameSummary,
     page: &mut GameDetailPageState,
     is_busy: bool,
     auto_fetch_steam_covers: bool,
+    developer_mode: bool,
     t: T,
     actions: &mut DetailViewActions,
 ) {
@@ -461,13 +474,103 @@ fn render_game_settings_subtab(
                 });
                 ui.end_row();
 
-                ui.label(t.label_ignore_patterns());
-                ui.add(
-                    egui::TextEdit::singleline(&mut page.edit_ignore_patterns_text)
-                        .desired_width(360.0)
-                        .hint_text("*.log, *.tmp"),
+                ui.label(t.pick("Tự đẩy lên Cloud", "Auto-push to Cloud"));
+                ui.checkbox(
+                    &mut page.edit_auto_sync,
+                    t.pick(
+                        "Tự động đẩy lên Cloud ngay sau khi Backup game này",
+                        "Automatically push to Cloud after backing up this game",
+                    ),
                 );
                 ui.end_row();
+
+                ui.label(t.pick("Lịch backup riêng", "Per-game Schedule"));
+                let schedule_label = |opt: Option<u32>| -> &'static str {
+                    match opt {
+                        None => t.pick("Theo lịch chung", "Follow global schedule"),
+                        Some(0) => t.pick("Tắt lịch tự động", "Disabled"),
+                        Some(1) => t.pick("Mỗi 1 giờ", "Every 1h"),
+                        Some(2) => t.pick("Mỗi 2 giờ", "Every 2h"),
+                        Some(6) => t.pick("Mỗi 6 giờ", "Every 6h"),
+                        Some(12) => t.pick("Mỗi 12 giờ", "Every 12h"),
+                        Some(24) => t.pick("Mỗi 24 giờ", "Every 24h"),
+                        Some(_) => t.pick("Tùy chỉnh", "Custom"),
+                    }
+                };
+                egui::ComboBox::from_id_salt("game_schedule_combo")
+                    .width(220.0)
+                    .selected_text(schedule_label(page.edit_schedule_hours))
+                    .show_ui(ui, |ui| {
+                        for opt in [None, Some(0), Some(1), Some(2), Some(6), Some(12), Some(24)] {
+                            ui.selectable_value(
+                                &mut page.edit_schedule_hours,
+                                opt,
+                                schedule_label(opt),
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(t.pick("Backup khi tắt game", "Backup on Exit"));
+                ui.checkbox(
+                    &mut page.edit_backup_on_exit,
+                    t.pick(
+                        "Tự động sao lưu mỗi lần thoát game này",
+                        "Automatically back up every time this game closes",
+                    ),
+                );
+                ui.end_row();
+
+                if page.edit_backup_on_exit {
+                    ui.label(t.pick("Tên tiến trình", "Process Name"));
+                    ui.vertical(|ui| {
+                        let hint = if page.steam.selected_appid.is_some() {
+                            t.pick(
+                                "Tự nhận theo Steam AppID (hoặc nhập vd: eldenring.exe)",
+                                "Auto-detected via Steam AppID (or enter e.g. eldenring.exe)",
+                            )
+                        } else {
+                            t.pick(
+                                "Nhập tên file chạy, vd: eldenring.exe, Celeste.bin.x86_64",
+                                "Executable name, e.g. eldenring.exe, Celeste.bin.x86_64",
+                            )
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut page.edit_process_name)
+                                .desired_width(360.0)
+                                .hint_text(hint),
+                        );
+                        let launch_opt = format!(
+                            "meosave-manager-cli run {} -- %command%",
+                            summary.entry.id
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t.pick(
+                                    "Steam Launch Options (chạy cả khi đóng app):",
+                                    "Steam Launch Options (works even when app is closed):",
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                            if ui.small_button(t.btn_copy()).clicked() {
+                                ui.ctx().copy_text(launch_opt.clone());
+                                actions.copied_toast = Some(launch_opt);
+                            }
+                        });
+                    });
+                    ui.end_row();
+                }
+
+                if developer_mode {
+                    ui.label(t.label_ignore_patterns());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut page.edit_ignore_patterns_text)
+                            .desired_width(360.0)
+                            .hint_text("*.log, *.tmp"),
+                    );
+                    ui.end_row();
+                }
             });
 
         ui.add_space(14.0);
@@ -494,6 +597,17 @@ fn render_game_settings_subtab(
                 new_name,
                 ignore_patterns: page.parsed_ignore_patterns(),
                 max_backups: page.edit_max_backups,
+                auto_sync: Some(page.edit_auto_sync),
+                schedule_interval_hours: page.edit_schedule_hours,
+                backup_on_exit: page.edit_backup_on_exit,
+                process_name: {
+                    let trimmed = page.edit_process_name.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                },
                 steam_appid: page.steam.selected_appid,
                 tiny_image_fallback: page.steam.selected_tiny_image.clone(),
                 custom_cover_path: page.custom_cover_path.clone(),

@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use save_manager_core::{
-    AppSettings, CloudBackendConfig, EncryptionConfig, GameSummary, SteamSearchItem,
-    StorageMetrics, VaultConfig, VaultManifest, scheduler::ScheduleStatus,
+use meosave_manager_core::{
+    AppSettings, CloudBackendConfig, DeviceCodeChallenge, EncryptionConfig, GameSummary,
+    GitHubQuotaInfo, PortableSetupPayload, SteamSearchItem, StorageMetrics, TokenApplyMode,
+    TokenExportOptions, TokenPreview, VaultConfig, VaultManifest, scheduler::ScheduleStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,19 +82,19 @@ pub enum CloudProviderPreset {
 
 impl CloudProviderPreset {
     pub const ALL: [Self; 5] = [
+        Self::GitHubRepo,
         Self::CloudflareR2,
         Self::BackblazeB2,
         Self::KoofrWebDav,
-        Self::GitHubRepo,
         Self::CustomS3,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::GitHubRepo => "GitHub (Free — Default)",
             Self::CloudflareR2 => "Cloudflare R2 (Free 10GB)",
             Self::BackblazeB2 => "Backblaze B2 (Free 10GB)",
             Self::KoofrWebDav => "Koofr / WebDAV (Free 10GB)",
-            Self::GitHubRepo => "GitHub Private Repo (Free)",
             Self::CustomS3 => "Custom S3 / MinIO",
         }
     }
@@ -132,7 +133,7 @@ pub struct VaultFormState {
 impl Default for VaultFormState {
     fn default() -> Self {
         Self {
-            preset: CloudProviderPreset::CloudflareR2,
+            preset: CloudProviderPreset::GitHubRepo,
             vault_name: "default".to_string(),
             s3_endpoint: "https://<ACCOUNT_ID>.r2.cloudflarestorage.com".to_string(),
             s3_region: "auto".to_string(),
@@ -143,10 +144,10 @@ impl Default for VaultFormState {
             webdav_endpoint: "https://app.koofr.net/dav/Koofr".to_string(),
             webdav_username: String::new(),
             webdav_password: String::new(),
-            webdav_root_path: "save-manager".to_string(),
+            webdav_root_path: "meosave-manager".to_string(),
             github_token: String::new(),
             github_owner: String::new(),
-            github_repo: "game-saves".to_string(),
+            github_repo: "meosave-manager-vault".to_string(),
             github_branch: "main".to_string(),
             encryption_enabled: false,
             encryption_passphrase: String::new(),
@@ -410,12 +411,16 @@ pub struct GameDetailPageState {
     pub edit_name: String,
     pub edit_max_backups: usize,
     pub edit_ignore_patterns_text: String,
+    pub edit_auto_sync: bool,
+    pub edit_schedule_hours: Option<u32>,
+    pub edit_backup_on_exit: bool,
+    pub edit_process_name: String,
     pub custom_cover_path: Option<PathBuf>,
     pub steam: SteamAutocompleteState,
 }
 
 impl GameDetailPageState {
-    pub fn from_summary(summary: &GameSummary) -> Self {
+    pub fn from_summary(summary: &GameSummary, global_auto_sync: bool) -> Self {
         Self {
             game_id: summary.entry.id.clone(),
             sub_tab: GameDetailSubTab::Backups,
@@ -424,6 +429,10 @@ impl GameDetailPageState {
             edit_name: summary.entry.name.clone(),
             edit_max_backups: summary.entry.max_backups,
             edit_ignore_patterns_text: summary.entry.ignore_patterns.join(", "),
+            edit_auto_sync: summary.entry.effective_auto_sync(global_auto_sync),
+            edit_schedule_hours: summary.entry.schedule_interval_hours,
+            edit_backup_on_exit: summary.entry.backup_on_exit,
+            edit_process_name: summary.entry.process_name.clone().unwrap_or_default(),
             custom_cover_path: None,
             steam: SteamAutocompleteState {
                 selected_appid: summary.entry.steam_appid,
@@ -456,6 +465,43 @@ pub struct DeleteConfirmModal {
 }
 
 #[derive(Debug, Clone)]
+pub struct SetupTokenUiState {
+    pub export_options: TokenExportOptions,
+    pub encrypt_token: bool,
+    pub export_master_passphrase: String,
+    pub generated_token: String,
+
+    pub import_token_input: String,
+    pub import_master_passphrase: String,
+    pub decoded_payload: Option<PortableSetupPayload>,
+    pub decoded_preview: Option<TokenPreview>,
+    pub apply_mode: TokenApplyMode,
+}
+
+impl Default for SetupTokenUiState {
+    fn default() -> Self {
+        Self {
+            export_options: TokenExportOptions::default(),
+            encrypt_token: true,
+            export_master_passphrase: String::new(),
+            generated_token: String::new(),
+            import_token_input: String::new(),
+            import_master_passphrase: String::new(),
+            decoded_payload: None,
+            decoded_preview: None,
+            apply_mode: TokenApplyMode::Merge,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeviceFlowUiState {
+    pub active: bool,
+    pub challenge: Option<DeviceCodeChallenge>,
+    pub show_token_drawer: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct DashboardSnapshot {
     pub games: Vec<GameSummary>,
     pub vault_config: Option<VaultConfig>,
@@ -463,6 +509,7 @@ pub struct DashboardSnapshot {
     pub remote_manifest: Option<VaultManifest>,
     pub schedule_status: Option<ScheduleStatus>,
     pub storage_metrics: StorageMetrics,
+    pub github_quota: Option<GitHubQuotaInfo>,
 }
 
 pub fn parse_ignore_csv(raw: &str) -> Vec<String> {

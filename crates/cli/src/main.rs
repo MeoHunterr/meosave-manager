@@ -1,15 +1,16 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
-use save_manager_core::{
-    BackupOutcome, CloudBackendConfig, EncryptionConfig, Result, SaveManager, SaveManagerError,
-    VaultConfig, scheduler,
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use meosave_manager_core::{
+    BackupOutcome, CloudBackendConfig, EncryptionConfig, GitHubStorage, Result, SaveManager,
+    SaveManagerError, TokenApplyMode, TokenExportOptions, VaultConfig, github_auth, scheduler,
+    setup_token,
 };
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "save-manager-cli",
+    name = "meosave-manager-cli",
     version,
     about = "Lightweight, cross-distro Linux game save backup & cloud vault sync tool"
 )]
@@ -33,7 +34,7 @@ enum Commands {
         #[arg(long)]
         max_backups: Option<usize>,
     },
-    /// Remove a tracked game from Save Manager
+    /// Remove a tracked game from meosave-manager
     Remove {
         /// Game ID or name
         game: String,
@@ -73,25 +74,109 @@ enum Commands {
         #[command(subcommand)]
         action: ScheduleCommands,
     },
+    /// Export, inspect, or import a portable Setup Token for fast new-machine onboarding
+    Token {
+        #[command(subcommand)]
+        action: TokenCommands,
+    },
+    /// Launch a game command (e.g. Steam `%command%`) and automatically back up when it exits
+    Run {
+        /// Game ID or name
+        game: String,
+        /// Command and arguments to run (place after `--`)
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Watch running games with `backup_on_exit` enabled and back them up automatically on exit
+    Watch {
+        /// Polling interval in seconds
+        #[arg(long, default_value_t = 5)]
+        interval_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliApplyMode {
+    Merge,
+    Overwrite,
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenCommands {
+    /// Generate a compact portable Setup Token (SMCFG1E.* encrypted by default)
+    Export {
+        /// Exclude cloud vault credentials from the token
+        #[arg(long)]
+        no_vault: bool,
+        /// Exclude vault encryption passphrase from the token
+        #[arg(long)]
+        no_vault_passphrase: bool,
+        /// Exclude application settings from the token
+        #[arg(long)]
+        no_settings: bool,
+        /// Include game list metadata (exported as unlinked, without local paths)
+        #[arg(long)]
+        include_games: bool,
+        /// Master passphrase to encrypt the token (recommended)
+        #[arg(long, env = "SAVE_MANAGER_TOKEN_PASSPHRASE", hide_env_values = true)]
+        master_passphrase: Option<String>,
+        /// Export without encryption (WARNING: credentials will be readable by anyone with the token)
+        #[arg(long)]
+        unencrypted: bool,
+    },
+    /// Decode and preview what a Setup Token contains without modifying local config
+    Inspect {
+        /// The SMCFG1E.* or SMCFG1P.* token string
+        token: String,
+        /// Master passphrase (required for SMCFG1E.* tokens)
+        #[arg(long, env = "SAVE_MANAGER_TOKEN_PASSPHRASE", hide_env_values = true)]
+        master_passphrase: Option<String>,
+    },
+    /// Import a Setup Token into ~/.config/meosave-manager/config.json (0600)
+    Import {
+        /// The SMCFG1E.* or SMCFG1P.* token string
+        token: String,
+        /// Master passphrase (required for SMCFG1E.* tokens)
+        #[arg(long, env = "SAVE_MANAGER_TOKEN_PASSPHRASE", hide_env_values = true)]
+        master_passphrase: Option<String>,
+        /// How to apply imported game entries (merge keeps existing linked games)
+        #[arg(long, value_enum, default_value_t = CliApplyMode::Merge)]
+        mode: CliApplyMode,
+    },
 }
 
 #[derive(Debug, Args)]
 struct BackupArgs {
-    /// Game ID or name (omit when using --all)
+    /// Game ID or name (omit when using --all or --scheduled)
     game: Option<String>,
     /// Back up all linked games
     #[arg(long)]
     all: bool,
+    /// Back up only games due by their per-game or global schedule (used by systemd timer)
+    #[arg(long)]
+    scheduled: bool,
     /// Push backups to the configured cloud vault after local backup
     #[arg(long)]
     sync: bool,
     /// Optional passphrase for cloud encryption
-    #[arg(long, env = "SAVE_MANAGER_PASSPHRASE", hide_env_values = true)]
+    #[arg(long, env = "MEOSAVE_PASSPHRASE", hide_env_values = true)]
     passphrase: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
 enum VaultCommands {
+    /// Sign in to GitHub using 1-click OAuth Device Flow (auto-creates private repo)
+    LoginGithub {
+        /// GitHub OAuth App Client ID (defaults to built-in meosave-manager OAuth App)
+        #[arg(long, env = "MEOSAVE_GITHUB_CLIENT_ID")]
+        client_id: Option<String>,
+        /// Private repository name to create or reuse
+        #[arg(long, default_value = "meosave-manager-vault")]
+        repo: String,
+        /// Vault name stored inside the repository
+        #[arg(long, default_value = "default")]
+        vault_name: String,
+    },
     /// Configure the cloud storage backend and vault settings
     Config {
         #[command(subcommand)]
@@ -252,7 +337,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::List => {
             let summaries = manager.list_games()?;
             if summaries.is_empty() {
-                println!("No games tracked yet. Use `save-manager-cli add <name> <path>` or `vault pull`.");
+                println!("No games tracked yet. Use `meosave-manager-cli add <name> <path>` or `vault pull`.");
                 return Ok(());
             }
             println!(
@@ -298,6 +383,34 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Backup(args) => {
+            if args.scheduled {
+                let results = manager.backup_scheduled()?;
+                let cfg = manager.load_config()?;
+                for (outcome, should_sync) in &results {
+                    print_backup_outcome(outcome);
+                    if *should_sync && cfg.vault.is_some() {
+                        let gid = match outcome {
+                            BackupOutcome::Created { game_id, .. }
+                            | BackupOutcome::SkippedUnchanged { game_id, .. }
+                            | BackupOutcome::SkippedUnlinked { game_id } => game_id.as_str(),
+                        };
+                        let report = manager
+                            .push_configured_vault(Some(gid), args.passphrase.as_deref())
+                            .await?;
+                        if report.uploaded_backups > 0 || report.pruned_remote_backups > 0 {
+                            println!(
+                                "Synced '{}' -> vault '{}': {} uploaded, {} pruned.",
+                                gid,
+                                report.vault_name,
+                                report.uploaded_backups,
+                                report.pruned_remote_backups
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
             if !args.all && args.game.is_none() {
                 return Err(SaveManagerError::Config(
                     "Specify a <game> or pass --all".to_string(),
@@ -364,6 +477,60 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Vault { action } => match action {
+            VaultCommands::LoginGithub {
+                client_id,
+                repo,
+                vault_name,
+            } => {
+                let cfg = manager.load_config()?;
+                let resolved_id = github_auth::resolve_client_id(
+                    client_id
+                        .as_deref()
+                        .or(cfg.settings.github_oauth_client_id.as_deref()),
+                )
+                .ok_or_else(|| {
+                    SaveManagerError::Config(
+                        "Missing GitHub OAuth Client ID. Pass --client-id <ID> or set SAVE_MANAGER_GITHUB_CLIENT_ID."
+                            .to_string(),
+                    )
+                })?;
+
+                let challenge = github_auth::request_device_code(&resolved_id).await?;
+                println!("Open this URL in your browser: {}", challenge.verification_uri);
+                println!("Enter code: {}", challenge.user_code);
+                println!("Waiting for GitHub authorization...");
+
+                let auth = github_auth::poll_and_provision_vault(
+                    &resolved_id,
+                    &challenge,
+                    Some(&repo),
+                )
+                .await?;
+
+                let vault_cfg = VaultConfig {
+                    vault_name: vault_name.clone(),
+                    backend: CloudBackendConfig::GitHub {
+                        token: auth.token,
+                        owner: auth.owner.clone(),
+                        repo: auth.repo.clone(),
+                        branch: auth.branch,
+                    },
+                    encryption: EncryptionConfig::default(),
+                };
+                manager.set_vault_config(vault_cfg)?;
+                println!(
+                    "Connected to GitHub: {}/{} (vault: '{}'{}).",
+                    auth.owner,
+                    auth.repo,
+                    vault_name,
+                    if auth.repo_created {
+                        ", created new private repo"
+                    } else {
+                        ", reused existing repo"
+                    }
+                );
+            }
+
             VaultCommands::Config { provider } => {
                 let vault_cfg = match provider {
                     VaultProviderCommands::S3 {
@@ -459,6 +626,24 @@ async fn run(cli: Cli) -> Result<()> {
             VaultCommands::Test => {
                 manager.test_configured_vault().await?;
                 println!("Cloud storage connection test succeeded.");
+                if let Some(v) = manager.load_config()?.vault
+                    && let CloudBackendConfig::GitHub {
+                        token,
+                        owner,
+                        repo,
+                        branch,
+                    } = v.backend
+                    && let Ok(gh) = GitHubStorage::new(token, owner, repo, branch)
+                    && let Ok(quota) = gh.fetch_repo_quota().await
+                {
+                    println!(
+                        "GitHub storage ({}): {:.1} MB used / {:.0} MB (~{:.1} MB remaining).",
+                        quota.repo_full_name,
+                        quota.used_mb(),
+                        quota.limit_mb(),
+                        quota.remaining_mb()
+                    );
+                }
             }
 
             VaultCommands::Pull { vault } => {
@@ -504,7 +689,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             ScheduleCommands::Disable => {
                 scheduler::disable_schedule()?;
-                println!("Disabled and stopped save-manager.timer.");
+                println!("Disabled and stopped meosave-manager.timer.");
             }
             ScheduleCommands::Status => {
                 let status = scheduler::schedule_status(manager.paths())?;
@@ -522,6 +707,167 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
         },
+
+        Commands::Token { action } => match action {
+            TokenCommands::Export {
+                no_vault,
+                no_vault_passphrase,
+                no_settings,
+                include_games,
+                master_passphrase,
+                unencrypted,
+            } => {
+                if !unencrypted && master_passphrase.as_deref().is_none_or(str::is_empty) {
+                    return Err(SaveManagerError::Crypto(
+                        "Provide --master-passphrase (or SAVE_MANAGER_TOKEN_PASSPHRASE), or explicitly pass --unencrypted"
+                            .to_string(),
+                    ));
+                }
+                if unencrypted {
+                    eprintln!(
+                        "WARNING: Exporting an unencrypted setup token (SMCFG1P.*). Store it only in a trusted password manager."
+                    );
+                }
+                let cfg = manager.load_config()?;
+                let opts = TokenExportOptions {
+                    include_vault: !no_vault,
+                    include_vault_passphrase: !no_vault_passphrase,
+                    include_settings: !no_settings,
+                    include_games,
+                };
+                let pass = if unencrypted {
+                    None
+                } else {
+                    master_passphrase.as_deref()
+                };
+                let token = setup_token::export_setup_token(&cfg, &opts, pass)?;
+                println!("{token}");
+            }
+            TokenCommands::Inspect {
+                token,
+                master_passphrase,
+            } => {
+                let (_, preview) =
+                    setup_token::decode_setup_token(&token, master_passphrase.as_deref())?;
+                println!(
+                    "Setup Token v{} ({})",
+                    preview.version,
+                    if preview.encrypted {
+                        "encrypted"
+                    } else {
+                        "unencrypted"
+                    }
+                );
+                println!(
+                    "  Cloud Vault:      {}",
+                    preview.vault_summary.as_deref().unwrap_or("none")
+                );
+                println!("  Vault Passphrase: {}", preview.has_vault_passphrase);
+                println!("  App Settings:     {}", preview.has_settings);
+                println!("  Games metadata:   {}", preview.game_count);
+                if !preview.game_names.is_empty() {
+                    println!("    -> {}", preview.game_names.join(", "));
+                }
+            }
+            TokenCommands::Import {
+                token,
+                master_passphrase,
+                mode,
+            } => {
+                let (payload, preview) =
+                    setup_token::decode_setup_token(&token, master_passphrase.as_deref())?;
+                let apply_mode = match mode {
+                    CliApplyMode::Merge => TokenApplyMode::Merge,
+                    CliApplyMode::Overwrite => TokenApplyMode::Overwrite,
+                };
+                let report =
+                    setup_token::apply_setup_token(manager.paths(), &payload, apply_mode)?;
+                println!(
+                    "Imported Setup Token v{} (vault: {}, settings: {}, +{} games added, {} games updated).",
+                    preview.version,
+                    report.applied_vault,
+                    report.applied_settings,
+                    report.added_games,
+                    report.updated_games
+                );
+            }
+        },
+
+        Commands::Run { game, command } => {
+            let (prog, args) = command
+                .split_first()
+                .ok_or_else(|| SaveManagerError::Config("No command provided".to_string()))?;
+            let status = std::process::Command::new(prog).args(args).status()?;
+
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let outcome = manager.backup_game(&game)?;
+            print_backup_outcome(&outcome);
+
+            let cfg = manager.load_config()?;
+            let should_sync = cfg
+                .games
+                .iter()
+                .find(|g| g.id == game || g.name.eq_ignore_ascii_case(&game))
+                .map(|g| g.effective_auto_sync(cfg.settings.auto_sync_on_manual_backup))
+                .unwrap_or(cfg.settings.auto_sync_on_manual_backup);
+            if should_sync && cfg.vault.is_some() {
+                let report = manager.push_configured_vault(Some(&game), None).await?;
+                println!(
+                    "Synced '{}' -> vault '{}': {} uploaded, {} pruned.",
+                    game, report.vault_name, report.uploaded_backups, report.pruned_remote_backups
+                );
+            }
+            if !status.success() {
+                return Err(SaveManagerError::Config(format!(
+                    "Wrapped process exited with status {status}"
+                )));
+            }
+        }
+
+        Commands::Watch { interval_secs } => {
+            let interval = std::time::Duration::from_secs(interval_secs.max(2));
+            let mut prev_running = std::collections::HashSet::<String>::new();
+            println!(
+                "Watching games with backup_on_exit enabled (poll every {}s). Press Ctrl+C to stop.",
+                interval.as_secs()
+            );
+            loop {
+                let cfg = manager.load_config()?;
+                let current = meosave_manager_core::process_watch::detect_running_games(&cfg.games);
+                let exited: Vec<String> = prev_running
+                    .iter()
+                    .filter(|id| !current.contains(*id))
+                    .cloned()
+                    .collect();
+                prev_running = current;
+
+                if !exited.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    for gid in exited {
+                        if let Ok(outcome) = manager.backup_game(&gid) {
+                            print_backup_outcome(&outcome);
+                            let should_sync = cfg
+                                .games
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .map(|g| g.effective_auto_sync(cfg.settings.auto_sync_on_manual_backup))
+                                .unwrap_or(cfg.settings.auto_sync_on_manual_backup);
+                            if should_sync
+                                && cfg.vault.is_some()
+                                && let Ok(report) =
+                                    manager.push_configured_vault(Some(&gid), None).await
+                            {
+                                println!(
+                                    "Auto-synced '{gid}': {} uploaded, {} pruned.",
+                                    report.uploaded_backups, report.pruned_remote_backups
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
     }
 
     Ok(())

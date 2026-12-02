@@ -158,9 +158,40 @@ pub async fn push_vault(
             .map(|b| (b.timestamp.clone(), b))
             .collect();
 
+        let max_keep = game.max_backups.max(1);
         let backups_dir = paths.game_backups_dir(&game.id);
+
+        // Determine the newest `max_keep` timestamps across remote + uploadable local backups.
+        let mut all_timestamps: BTreeSet<String> = merged_by_ts.keys().cloned().collect();
         for local_ver in &local_versions {
-            if merged_by_ts.contains_key(&local_ver.timestamp) {
+            if backups_dir.join(&local_ver.filename).exists() {
+                all_timestamps.insert(local_ver.timestamp.clone());
+            }
+        }
+        let keep_timestamps: BTreeSet<String> = all_timestamps
+            .into_iter()
+            .rev()
+            .take(max_keep)
+            .collect();
+
+        // Prune older remote backups before uploading new ones so cloud stays within `max_backups`.
+        let stale_remote_keys: Vec<String> = merged_by_ts
+            .keys()
+            .filter(|ts| !keep_timestamps.contains(*ts))
+            .cloned()
+            .collect();
+        for ts in stale_remote_keys {
+            if let Some(old) = merged_by_ts.remove(&ts) {
+                let remote_key = save_remote_path(vault_name, &game.id, &old.filename);
+                storage.delete(&remote_key).await?;
+                pruned_remote_backups += 1;
+            }
+        }
+
+        for local_ver in &local_versions {
+            if !keep_timestamps.contains(&local_ver.timestamp)
+                || merged_by_ts.contains_key(&local_ver.timestamp)
+            {
                 continue;
             }
             let local_file = backups_dir.join(&local_ver.filename);
@@ -194,11 +225,9 @@ pub async fn push_vault(
             );
         }
 
-        // Apply rolling backup retention on cloud (`max_backups`).
         let mut all_versions: Vec<BackupVersion> = merged_by_ts.into_values().collect();
         all_versions.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
 
-        let max_keep = game.max_backups.max(1);
         if all_versions.len() > max_keep {
             let excess = all_versions.len() - max_keep;
             let to_delete: Vec<BackupVersion> = all_versions.drain(..excess).collect();
@@ -206,6 +235,24 @@ pub async fn push_vault(
                 let remote_key = save_remote_path(vault_name, &game.id, &old.filename);
                 storage.delete(&remote_key).await?;
                 pruned_remote_backups += 1;
+            }
+        }
+
+        // Reconcile any orphaned remote archives for this game not in the kept `max_keep` set.
+        let kept_remote_keys: BTreeSet<String> = all_versions
+            .iter()
+            .map(|v| save_remote_path(vault_name, &game.id, &v.filename))
+            .collect();
+        let game_remote_prefix = format!("vault/{vault_name}/saves/{}/", game.id);
+        if let Ok(remote_files) = storage.list(&game_remote_prefix).await {
+            for remote_path in remote_files {
+                let norm = remote_path.trim_start_matches('/');
+                if (norm.ends_with(".tar.zst") || norm.ends_with(".tar.zst.enc"))
+                    && !kept_remote_keys.contains(norm)
+                {
+                    let _ = storage.delete(norm).await;
+                    pruned_remote_backups += 1;
+                }
             }
         }
 
@@ -278,6 +325,10 @@ pub async fn pull_vault(
                 last_backup_at: remote.last_backup_at,
                 steam_appid: remote.steam_appid,
                 cover_path: None,
+                auto_sync: None,
+                schedule_interval_hours: None,
+                backup_on_exit: false,
+                process_name: None,
             });
             newly_added_unlinked.push(game_id.clone());
         }

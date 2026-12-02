@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use crate::error::Result;
 use crate::model::CloudBackendConfig;
 
-pub use github_backend::GitHubStorage;
+pub use github_backend::{GITHUB_RECOMMENDED_LIMIT_BYTES, GitHubQuotaInfo, GitHubStorage};
 pub use opendal_backend::OpendalStorage;
 
 /// Unified async cloud storage abstraction implemented across S3, WebDAV, GitHub, and Mock backends.

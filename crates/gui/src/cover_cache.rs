@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, TextureId};
 use image::imageops::FilterType;
-use save_manager_core::GameSummary;
+use meosave_manager_core::GameSummary;
 
 const MAX_BANNER_WIDTH: u32 = 460;
 const THUMB_SIZE: u32 = 48;

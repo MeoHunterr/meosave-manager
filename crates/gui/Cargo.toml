@@ -1,16 +1,16 @@
 [package]
-name = "save-manager-gui"
+name = "meosave-manager-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lightweight egui/eframe desktop GUI for Save Manager (Wayland/X11, xdg-portal, zero GTK3/OpenSSL)"
+description = "Lightweight egui/eframe desktop GUI for meosave-manager (Wayland/X11, xdg-portal, zero GTK3/OpenSSL)"
 
 [[bin]]
-name = "save-manager-gui"
+name = "meosave-manager-gui"
 path = "src/main.rs"
 
 [dependencies]
-save-manager-core.workspace = true
+meosave-manager-core.workspace = true
 eframe.workspace = true
 egui-phosphor.workspace = true
 image.workspace = true

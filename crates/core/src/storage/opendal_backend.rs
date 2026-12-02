@@ -152,8 +152,8 @@ impl CloudStorage for OpendalStorage {
     }
 
     async fn test_connection(&self) -> Result<()> {
-        let probe_path = ".save-manager-probe";
-        let payload = b"save-manager-ok".to_vec();
+        let probe_path = ".meosave-manager-probe";
+        let payload = b"meosave-manager-ok".to_vec();
         self.put(probe_path, payload.clone()).await?;
         let read_back = self.get(probe_path).await?;
         let _ = self.delete(probe_path).await;

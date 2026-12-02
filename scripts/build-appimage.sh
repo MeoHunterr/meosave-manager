@@ -53,10 +53,10 @@ else
     fi
 fi
 
-CLI_BIN="${BIN_DIR}/save-manager-cli"
-GUI_BIN="${BIN_DIR}/save-manager-gui"
-ICON_PNG="${ROOT_DIR}/assets/save-manager.png"
-ICON_SVG="${ROOT_DIR}/assets/save-manager.svg"
+CLI_BIN="${BIN_DIR}/meosave-manager-cli"
+GUI_BIN="${BIN_DIR}/meosave-manager-gui"
+ICON_PNG="${ROOT_DIR}/assets/meosave-manager.png"
+ICON_SVG="${ROOT_DIR}/assets/meosave-manager.svg"
 
 if [[ ! -x "${CLI_BIN}" || ! -x "${GUI_BIN}" ]]; then
     echo "Error: Release binaries not found in ${BIN_DIR}" >&2
@@ -66,7 +66,7 @@ fi
 APPDIR="${ROOT_DIR}/target/appimage/AppDir"
 DIST_DIR="${ROOT_DIR}/dist"
 TOOLS_DIR="${ROOT_DIR}/target/tools"
-OUT_APPIMAGE="${DIST_DIR}/SaveManager-${ARCH}.AppImage"
+OUT_APPIMAGE="${DIST_DIR}/meosave-manager-${ARCH}.AppImage"
 
 echo "==> Assembling AppDir at ${APPDIR}..."
 rm -rf "${APPDIR}"
@@ -76,28 +76,28 @@ mkdir -p "${APPDIR}/usr/bin" \
     "${DIST_DIR}" \
     "${TOOLS_DIR}"
 
-install -Dm755 "${GUI_BIN}" "${APPDIR}/usr/bin/save-manager-gui"
-install -Dm755 "${CLI_BIN}" "${APPDIR}/usr/bin/save-manager-cli"
-install -Dm644 "${ICON_PNG}" "${APPDIR}/save-manager.png"
-install -Dm644 "${ICON_PNG}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/save-manager.png"
-install -Dm644 "${ICON_SVG}" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/save-manager.svg"
-ln -sf "save-manager.png" "${APPDIR}/.DirIcon"
+install -Dm755 "${GUI_BIN}" "${APPDIR}/usr/bin/meosave-manager-gui"
+install -Dm755 "${CLI_BIN}" "${APPDIR}/usr/bin/meosave-manager-cli"
+install -Dm644 "${ICON_PNG}" "${APPDIR}/meosave-manager.png"
+install -Dm644 "${ICON_PNG}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/meosave-manager.png"
+install -Dm644 "${ICON_SVG}" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/meosave-manager.svg"
+ln -sf "meosave-manager.png" "${APPDIR}/.DirIcon"
 
-cat > "${APPDIR}/save-manager.desktop" <<'EOF'
+cat > "${APPDIR}/meosave-manager.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Save Manager
+Name=meosave-manager
 GenericName=Game Save Backup & Cloud Sync
 Comment=Lightweight game save backup & cloud vault sync tool
 Exec=AppRun
-Icon=save-manager
+Icon=meosave-manager
 Terminal=false
 Categories=Utility;
-Keywords=game;save;backup;sync;cloud;r2;b2;webdav;
+Keywords=game;save;backup;sync;cloud;github;r2;b2;webdav;
 StartupNotify=true
-StartupWMClass=save-manager
+StartupWMClass=meosave-manager
 EOF
-chmod 644 "${APPDIR}/save-manager.desktop"
+chmod 644 "${APPDIR}/meosave-manager.desktop"
 
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/bin/sh
@@ -105,17 +105,17 @@ set -e
 HERE="$(dirname "$(readlink -f "$0")")"
 ARGV0_BASE="$(basename "${ARGV0:-$0}")"
 
-# Dispatch to CLI if invoked via `save-manager-cli` symlink, or with `cli` / `--cli` prefix.
-if [ "${ARGV0_BASE}" = "save-manager-cli" ]; then
-    exec "${HERE}/usr/bin/save-manager-cli" "$@"
+# Dispatch to CLI if invoked via `meosave-manager-cli` symlink, or with `cli` / `--cli` prefix.
+if [ "${ARGV0_BASE}" = "meosave-manager-cli" ]; then
+    exec "${HERE}/usr/bin/meosave-manager-cli" "$@"
 fi
 
 if [ "${1:-}" = "cli" ] || [ "${1:-}" = "--cli" ]; then
     shift
-    exec "${HERE}/usr/bin/save-manager-cli" "$@"
+    exec "${HERE}/usr/bin/meosave-manager-cli" "$@"
 fi
 
-exec "${HERE}/usr/bin/save-manager-gui" "$@"
+exec "${HERE}/usr/bin/meosave-manager-gui" "$@"
 EOF
 chmod 755 "${APPDIR}/AppRun"
 
@@ -136,6 +136,7 @@ else
 fi
 
 echo "==> Packaging ${OUT_APPIMAGE}..."
+rm -f "${OUT_APPIMAGE}"
 ARCH="${ARCH}" "${APPIMAGETOOL}" "${APPIMAGETOOL_ARGS[@]}" "${APPDIR}" "${OUT_APPIMAGE}"
 chmod +x "${OUT_APPIMAGE}"
 

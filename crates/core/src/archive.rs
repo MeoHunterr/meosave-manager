@@ -127,7 +127,7 @@ fn extract_dir_archive(archive_path: &Path, dest: &Path) -> Result<()> {
 
     // Stage in the SAME parent directory so atomic `rename` stays on the same mount point (avoids EXDEV).
     let staging = Builder::new()
-        .prefix(".save-manager-staging-")
+        .prefix(".meosave-manager-staging-")
         .tempdir_in(parent)?;
     let staging_path = staging.path().to_path_buf();
 
@@ -136,7 +136,7 @@ fn extract_dir_archive(archive_path: &Path, dest: &Path) -> Result<()> {
     let mut backup_old_path: Option<PathBuf> = None;
     if dest.exists() {
         let old_holder = Builder::new()
-            .prefix(".save-manager-prev-")
+            .prefix(".meosave-manager-prev-")
             .tempdir_in(parent)?;
         let old_target = old_holder.keep();
         // Remove the empty placeholder dir so rename can take its path cleanly.
@@ -192,7 +192,7 @@ fn extract_single_file_archive(archive_path: &Path, dest: &Path) -> Result<()> {
             let mode = entry.header().mode().ok();
 
             let mut tmp = Builder::new()
-                .prefix(".save-manager-file-")
+                .prefix(".meosave-manager-file-")
                 .suffix(".tmp")
                 .tempfile_in(parent)?;
             std::io::copy(&mut entry, &mut tmp)?;

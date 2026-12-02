@@ -7,9 +7,10 @@ use eframe::egui::{
     Shape, Stroke, Vec2,
 };
 use egui_phosphor::regular as icons;
-use save_manager_core::{
-    AppPaths, AppSettings, GameSummary, Language, ProcessMemoryMetrics, StorageMetrics,
-    VaultManifest, ViewMode, metrics, scheduler::ScheduleStatus,
+use meosave_manager_core::{
+    AppPaths, AppSettings, CloudBackendConfig, GameSummary, GitHubQuotaInfo, Language,
+    ProcessMemoryMetrics, StorageMetrics, TokenApplyMode, VaultConfig, VaultManifest, ViewMode,
+    metrics, scheduler::ScheduleStatus, setup_token,
 };
 
 use crate::cover_cache::CoverCache;
@@ -17,9 +18,10 @@ use crate::detail_view;
 use crate::guides;
 use crate::i18n::T;
 use crate::state::{
-    ActiveTab, AddGameModal, CloudProviderPreset, DeleteConfirmModal, GameDetailPageState,
-    LogEntry, PickerPurpose, RestoreConfirmModal, SteamAutocompleteState, SyncBadge, ToastLevel,
-    ToastMessage, VaultFormState, compute_sync_badge, format_bytes, parse_ignore_csv,
+    ActiveTab, AddGameModal, CloudProviderPreset, DeleteConfirmModal, DeviceFlowUiState,
+    GameDetailPageState, LogEntry, PickerPurpose, RestoreConfirmModal, SetupTokenUiState,
+    SteamAutocompleteState, SyncBadge, ToastLevel, ToastMessage, VaultFormState,
+    compute_sync_badge, format_bytes, parse_ignore_csv,
 };
 use crate::theme::{
     self, ACCENT, BG_CARD, BG_DEEP, BG_ELEVATED, BG_SIDEBAR, BORDER_HOVER, BORDER_SUBTLE, DANGER,
@@ -42,10 +44,15 @@ pub struct SaveManagerApp {
     schedule_status: Option<ScheduleStatus>,
     settings: AppSettings,
     settings_ignores_draft: String,
+    settings_gh_client_id_draft: String,
     settings_loaded_once: bool,
 
+    connected_vault: Option<VaultConfig>,
+    github_quota: Option<GitHubQuotaInfo>,
+    device_flow: DeviceFlowUiState,
     vault_form: VaultFormState,
     vault_loaded_once: bool,
+    token_ui: SetupTokenUiState,
 
     storage_metrics: StorageMetrics,
     mem_metrics: Option<ProcessMemoryMetrics>,
@@ -92,9 +99,14 @@ impl SaveManagerApp {
             schedule_status: None,
             settings: default_settings,
             settings_ignores_draft: default_ignores,
+            settings_gh_client_id_draft: String::new(),
             settings_loaded_once: false,
+            connected_vault: None,
+            github_quota: None,
+            device_flow: DeviceFlowUiState::default(),
             vault_form: VaultFormState::default(),
             vault_loaded_once: false,
+            token_ui: SetupTokenUiState::default(),
             storage_metrics: StorageMetrics::default(),
             mem_metrics: metrics::read_process_memory_metrics(),
             last_rss_poll: Instant::now(),
@@ -157,7 +169,10 @@ impl SaveManagerApp {
 
     fn open_game_detail(&mut self, game_id: &str) {
         if let Some(summary) = self.games.iter().find(|g| g.entry.id == game_id) {
-            self.detail_page = Some(GameDetailPageState::from_summary(summary));
+            self.detail_page = Some(GameDetailPageState::from_summary(
+                summary,
+                self.settings.auto_sync_on_manual_backup,
+            ));
             self.active_tab = ActiveTab::GameDetail(game_id.to_string());
             self.worker.send(WorkerRequest::LoadRestoreVersions {
                 game_id: game_id.to_string(),
@@ -175,6 +190,13 @@ impl SaveManagerApp {
                     let snap = *snap;
                     self.games = snap.games;
                     self.storage_metrics = snap.storage_metrics;
+                    self.connected_vault = snap.vault_config.clone();
+                    if snap.vault_config.is_none() {
+                        self.github_quota = None;
+                        self.remote_manifest = None;
+                    } else if snap.github_quota.is_some() {
+                        self.github_quota = snap.github_quota;
+                    }
                     if snap.remote_manifest.is_some() {
                         self.remote_manifest = snap.remote_manifest;
                     }
@@ -187,6 +209,11 @@ impl SaveManagerApp {
                     if !self.settings_loaded_once {
                         self.settings_ignores_draft =
                             snap.settings.default_ignore_patterns.join(", ");
+                        self.settings_gh_client_id_draft = snap
+                            .settings
+                            .github_oauth_client_id
+                            .clone()
+                            .unwrap_or_default();
                         self.settings = snap.settings;
                         self.settings_loaded_once = true;
                     }
@@ -272,18 +299,59 @@ impl SaveManagerApp {
                 WorkerEvent::MetricsLoaded(m) => {
                     self.storage_metrics = m;
                 }
+                WorkerEvent::SetupTokenGenerated(token) => {
+                    self.token_ui.generated_token = token;
+                }
+                WorkerEvent::SetupTokenDecoded { payload, preview } => {
+                    self.token_ui.decoded_payload = Some(*payload);
+                    self.token_ui.decoded_preview = Some(preview);
+                }
+                WorkerEvent::SetupTokenApplied(snap) => {
+                    let snap = *snap;
+                    self.games = snap.games;
+                    self.storage_metrics = snap.storage_metrics;
+                    self.remote_manifest = snap.remote_manifest;
+                    self.connected_vault = snap.vault_config.clone();
+                    self.github_quota = snap.github_quota;
+                    self.settings_ignores_draft =
+                        snap.settings.default_ignore_patterns.join(", ");
+                    self.settings_gh_client_id_draft = snap
+                        .settings
+                        .github_oauth_client_id
+                        .clone()
+                        .unwrap_or_default();
+                    self.settings = snap.settings;
+                    if let Some(vcfg) = snap.vault_config {
+                        self.vault_form.load_from_vault_config(&vcfg);
+                        self.vault_loaded_once = true;
+                    }
+                    self.token_ui.decoded_payload = None;
+                    self.token_ui.decoded_preview = None;
+                    self.token_ui.import_token_input.clear();
+                    self.token_ui.import_master_passphrase.clear();
+                }
+                WorkerEvent::GitHubDeviceChallenge(challenge) => {
+                    ctx.copy_text(challenge.user_code.clone());
+                    self.device_flow.active = true;
+                    self.device_flow.challenge = Some(challenge);
+                }
+                WorkerEvent::GitHubDeviceFlowFinished => {
+                    self.device_flow.active = false;
+                    self.device_flow.challenge = None;
+                }
+                WorkerEvent::GitHubQuotaLoaded(quota) => {
+                    self.github_quota = quota;
+                }
                 WorkerEvent::Toast { level, message } => {
                     self.push_toast(level, message);
                 }
             }
         }
 
-        // Handle debounced Steam search (350ms) for Add & Edit modals.
         self.tick_steam_debounce(ctx, false);
         self.tick_steam_debounce(ctx, true);
 
-        // Update real-time process RAM (PSS/Private/VmRSS) every 3 seconds ONLY when Settings tab is active.
-        if self.active_tab == ActiveTab::Settings {
+        if self.active_tab == ActiveTab::Settings && self.settings.developer_mode {
             if self.last_rss_poll.elapsed() >= Duration::from_secs(3) {
                 self.mem_metrics = metrics::read_process_memory_metrics();
                 self.last_rss_poll = Instant::now();
@@ -356,12 +424,12 @@ impl SaveManagerApp {
                             .inner_margin(Margin::symmetric(7, 4))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("SM").size(13.0).strong().color(Color32::WHITE),
+                                    RichText::new("MS").size(13.0).strong().color(Color32::WHITE),
                                 );
                             });
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new("Save Manager")
+                                RichText::new("meosave-manager")
                                     .size(15.5)
                                     .strong()
                                     .color(TEXT_PRIMARY),
@@ -633,7 +701,9 @@ impl SaveManagerApp {
                                 if ui.add_enabled(!self.is_busy(), bkp_btn).clicked() {
                                     self.worker.send(WorkerRequest::BackupGame {
                                         game_id: game.entry.id.clone(),
-                                        sync_after: self.settings.auto_sync_on_manual_backup,
+                                        sync_after: game
+                                            .entry
+                                            .effective_auto_sync(self.settings.auto_sync_on_manual_backup),
                                     });
                                     self.worker.send(WorkerRequest::LoadRestoreVersions {
                                         game_id: game.entry.id.clone(),
@@ -753,6 +823,38 @@ impl SaveManagerApp {
                         {
                             self.active_tab = ActiveTab::Schedule;
                             self.worker.send(WorkerRequest::RefreshSchedule);
+                        }
+
+                        if let Some(ref quota) = self.github_quota {
+                            ui.separator();
+                            let ratio = quota.usage_ratio();
+                            let q_color = if ratio >= 0.9 {
+                                DANGER
+                            } else if ratio >= 0.7 {
+                                WARN
+                            } else {
+                                SUCCESS
+                            };
+                            let q_label = match self.settings.language {
+                                Language::Vi => {
+                                    format!("GitHub: còn ~{:.0} MB", quota.remaining_mb())
+                                }
+                                Language::En => {
+                                    format!("GitHub: ~{:.0} MB left", quota.remaining_mb())
+                                }
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(q_label).small().color(q_color),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.active_tab = ActiveTab::CloudVault;
+                            }
                         }
                     });
                 });
@@ -976,16 +1078,59 @@ impl SaveManagerApp {
             self.open_game_detail(&id);
         }
         if let Some(id) = quick_backup_id {
+            let sync_after = self
+                .games
+                .iter()
+                .find(|g| g.entry.id == id)
+                .map(|g| g.entry.effective_auto_sync(self.settings.auto_sync_on_manual_backup))
+                .unwrap_or(self.settings.auto_sync_on_manual_backup);
             self.worker.send(WorkerRequest::BackupGame {
                 game_id: id,
-                sync_after: self.settings.auto_sync_on_manual_backup,
+                sync_after,
             });
         }
     }
 
     fn render_cloud_vault(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
+        let dev_mode = self.settings.developer_mode;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
+            self.render_github_quick_card(ui);
+
+            if !dev_mode {
+                ui.add_space(12.0);
+                theme::card_frame().show(ui, |ui| {
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("{}  {}", icons::KEY, t.token_section_title()))
+                            .size(15.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    )
+                    .default_open(self.device_flow.show_token_drawer)
+                    .show(ui, |ui| {
+                        self.device_flow.show_token_drawer = true;
+                        ui.add_space(6.0);
+                        self.render_setup_token_inner(ui);
+                    });
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(t.dev_mode_hint_cloud()).small().color(TEXT_MUTED));
+                    if ui
+                        .small_button(t.pick("Mở Cài đặt", "Open Settings"))
+                        .clicked()
+                    {
+                        self.active_tab = ActiveTab::Settings;
+                        self.mem_metrics = metrics::read_process_memory_metrics();
+                        self.worker.send(WorkerRequest::RefreshMetrics);
+                    }
+                });
+                return;
+            }
+
+            ui.add_space(12.0);
             theme::card_frame().show(ui, |ui| {
                 ui.label(
                     RichText::new(t.vault_config_title())
@@ -1261,19 +1406,531 @@ impl SaveManagerApp {
                     }
                 }
             });
+
+            ui.add_space(12.0);
+            self.render_setup_token_card(ui);
         });
+    }
+
+    fn render_github_quick_card(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        let is_busy = self.is_busy();
+        let mut copied_code: Option<String> = None;
+
+        let connected_summary = self.connected_vault.as_ref().map(|v| match &v.backend {
+            CloudBackendConfig::GitHub { owner, repo, .. } => {
+                (true, format!("{owner}/{repo}"))
+            }
+            CloudBackendConfig::S3 { bucket, .. } => (false, format!("S3: {bucket}")),
+            CloudBackendConfig::WebDav { endpoint, .. } => (false, format!("WebDAV: {endpoint}")),
+        });
+
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{}  {}", icons::CLOUD_ARROW_UP, t.gh_simple_title()))
+                        .size(17.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                if let Some((_, ref label)) = connected_summary {
+                    theme::chip(
+                        ui,
+                        &format!("{} {label}", icons::CHECK),
+                        Color32::from_rgb(6, 78, 59),
+                        SUCCESS,
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(t.gh_simple_desc()).small().color(TEXT_MUTED));
+            ui.add_space(12.0);
+
+            if let Some(ref quota) = self.github_quota {
+                let ratio = quota.usage_ratio();
+                let bar_color = if ratio >= 0.9 {
+                    DANGER
+                } else if ratio >= 0.7 {
+                    WARN
+                } else {
+                    SUCCESS
+                };
+                let used_display = if quota.used_bytes > 0 && quota.used_mb() < 0.1 {
+                    format_bytes(quota.used_bytes)
+                } else {
+                    format!("{:.1} MB", quota.used_mb())
+                };
+                let quota_text = match self.settings.language {
+                    Language::Vi => format!(
+                        "Dung lượng GitHub ({}): Đã dùng {} / {:.0} MB — Còn lại ~{:.1} MB",
+                        quota.repo_full_name,
+                        used_display,
+                        quota.limit_mb(),
+                        quota.remaining_mb()
+                    ),
+                    Language::En => format!(
+                        "GitHub Storage ({}): {} used / {:.0} MB — ~{:.1} MB remaining",
+                        quota.repo_full_name,
+                        used_display,
+                        quota.limit_mb(),
+                        quota.remaining_mb()
+                    ),
+                };
+                ui.label(RichText::new(quota_text).small().strong().color(TEXT_PRIMARY));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(ratio)
+                        .desired_height(10.0)
+                        .fill(bar_color)
+                        .corner_radius(CornerRadius::same(5)),
+                );
+                ui.add_space(12.0);
+            }
+
+            if self.device_flow.active
+                && let Some(challenge) = self.device_flow.challenge.clone()
+            {
+                Frame::new()
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.5, ACCENT))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t.gh_enter_code_hint())
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            Frame::new()
+                                .fill(Color32::from_rgb(14, 14, 18))
+                                .stroke(Stroke::new(1.0, BORDER_HOVER))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(16, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&challenge.user_code)
+                                            .monospace()
+                                            .size(22.0)
+                                            .strong()
+                                            .color(INFO),
+                                    );
+                                });
+                            ui.add_space(8.0);
+                            if ui.button(t.btn_copy_code()).clicked() {
+                                ui.ctx().copy_text(challenge.user_code.clone());
+                                copied_code = Some(challenge.user_code.clone());
+                            }
+                            let open_btn = egui::Button::new(
+                                RichText::new(t.btn_open_github_page())
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT);
+                            if ui.add(open_btn).clicked() {
+                                self.worker.send(WorkerRequest::OpenUrl {
+                                    url: challenge.verification_uri.clone(),
+                                });
+                            }
+                            if ui.button(t.btn_cancel()).clicked() {
+                                self.worker.send(WorkerRequest::CancelGitHubDeviceFlow);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(t.pick(
+                                    "Đang chờ bạn bấm Authorize trên trình duyệt...",
+                                    "Waiting for browser authorization...",
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if connected_summary.is_none() {
+                        let login_btn = egui::Button::new(
+                            RichText::new(format!(
+                                "{}  {}",
+                                icons::SIGN_IN,
+                                t.btn_login_github()
+                            ))
+                            .size(14.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(SUCCESS)
+                        .corner_radius(CornerRadius::same(7));
+                        if ui.add_enabled(!is_busy, login_btn).clicked() {
+                            self.device_flow.active = true;
+                            self.worker.send(WorkerRequest::StartGitHubDeviceFlow {
+                                client_id_override: self.settings.github_oauth_client_id.clone(),
+                                vault_name: self.vault_form.vault_name.clone(),
+                            });
+                        }
+                    } else {
+                        let push_btn = egui::Button::new(
+                            RichText::new(format!(
+                                "{}  {}",
+                                icons::CLOUD_ARROW_UP,
+                                t.btn_sync_cloud()
+                            ))
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT);
+                        if ui.add_enabled(!is_busy, push_btn).clicked() {
+                            self.worker.send(WorkerRequest::PushVault);
+                        }
+
+                        let pull_btn = egui::Button::new(
+                            RichText::new(format!(
+                                "{}  {}",
+                                icons::CLOUD_ARROW_DOWN,
+                                t.btn_load_from_cloud()
+                            ))
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(SUCCESS);
+                        if ui.add_enabled(!is_busy, pull_btn).clicked() {
+                            self.worker.send(WorkerRequest::QuickPullFromCloud);
+                        }
+
+                        if ui
+                            .add_enabled(!is_busy, egui::Button::new(t.btn_login_github()))
+                            .clicked()
+                        {
+                            self.device_flow.active = true;
+                            self.worker.send(WorkerRequest::StartGitHubDeviceFlow {
+                                client_id_override: self.settings.github_oauth_client_id.clone(),
+                                vault_name: self.vault_form.vault_name.clone(),
+                            });
+                        }
+
+                        if ui
+                            .add_enabled(
+                                !is_busy,
+                                egui::Button::new(
+                                    RichText::new(t.btn_disconnect_cloud()).color(DANGER),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.worker.send(WorkerRequest::DisconnectVault);
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(code) = copied_code {
+            self.push_toast(
+                ToastLevel::Info,
+                match self.settings.language {
+                    Language::Vi => format!("Đã sao chép mã: {code}"),
+                    Language::En => format!("Copied code: {code}"),
+                },
+            );
+        }
+    }
+
+    fn render_setup_token_card(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        theme::card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{}  {}", icons::KEY, t.token_section_title()))
+                    .size(16.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(RichText::new(t.token_section_desc()).small().color(TEXT_MUTED));
+            ui.add_space(12.0);
+            self.render_setup_token_inner(ui);
+        });
+    }
+
+    fn render_setup_token_inner(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        let is_busy = self.is_busy();
+        let mut toast_msg: Option<(ToastLevel, String)> = None;
+
+        ui.columns(2, |cols| {
+                cols[0].vertical(|ui| {
+                    ui.label(
+                        RichText::new(t.token_export_title())
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.checkbox(&mut self.token_ui.export_options.include_vault, t.token_opt_vault());
+                    ui.add_enabled(
+                        self.token_ui.export_options.include_vault,
+                        egui::Checkbox::new(
+                            &mut self.token_ui.export_options.include_vault_passphrase,
+                            t.token_opt_vault_pass(),
+                        ),
+                    );
+                    ui.checkbox(
+                        &mut self.token_ui.export_options.include_settings,
+                        t.token_opt_settings(),
+                    );
+                    ui.checkbox(&mut self.token_ui.export_options.include_games, t.token_opt_games());
+
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.token_ui.encrypt_token, t.token_encrypt_check());
+
+                    if self.token_ui.encrypt_token {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.token_ui.export_master_passphrase)
+                                .password(!self.vault_form.show_secrets)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(t.token_master_pass()),
+                        );
+                    } else {
+                        ui.label(RichText::new(t.token_unencrypted_warn()).small().color(WARN));
+                    }
+
+                    ui.add_space(8.0);
+                    let gen_btn = egui::Button::new(
+                        RichText::new(t.btn_generate_token())
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT);
+                    if ui.add_enabled(!is_busy, gen_btn).clicked() {
+                        let pass = if self.token_ui.encrypt_token {
+                            let p = self.token_ui.export_master_passphrase.trim().to_string();
+                            if p.is_empty() {
+                                toast_msg = Some((
+                                    ToastLevel::Error,
+                                    t.pick(
+                                        "Vui lòng nhập Master Passphrase để mã hóa token",
+                                        "Please enter a Master Passphrase to encrypt the token",
+                                    )
+                                    .to_string(),
+                                ));
+                                None
+                            } else {
+                                Some(Some(p))
+                            }
+                        } else {
+                            Some(None)
+                        };
+
+                        if let Some(master_passphrase) = pass {
+                            self.worker.send(WorkerRequest::ExportSetupToken {
+                                options: self.token_ui.export_options.clone(),
+                                master_passphrase,
+                            });
+                        }
+                    }
+
+                    if !self.token_ui.generated_token.is_empty() {
+                        ui.add_space(8.0);
+                        let mut display = self.token_ui.generated_token.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut display)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .interactive(false),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.small_button(t.btn_copy_token()).clicked() {
+                                ui.ctx().copy_text(self.token_ui.generated_token.clone());
+                                toast_msg = Some((
+                                    ToastLevel::Info,
+                                    t.pick(
+                                        "Đã sao chép Setup Token vào clipboard",
+                                        "Copied Setup Token to clipboard",
+                                    )
+                                    .to_string(),
+                                ));
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} chars",
+                                    self.token_ui.generated_token.len()
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    }
+                });
+
+                cols[1].vertical(|ui| {
+                    ui.label(
+                        RichText::new(t.token_import_title())
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+
+                    let token_resp = ui.add(
+                        egui::TextEdit::multiline(&mut self.token_ui.import_token_input)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("SMCFG1E...."),
+                    );
+                    if token_resp.changed() {
+                        self.token_ui.decoded_payload = None;
+                        self.token_ui.decoded_preview = None;
+                    }
+
+                    let needs_pass = setup_token::is_token_encrypted(&self.token_ui.import_token_input)
+                        .unwrap_or(true);
+                    if needs_pass {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.token_ui.import_master_passphrase)
+                                .password(!self.vault_form.show_secrets)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(t.token_master_pass()),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    let preview_btn = egui::Button::new(
+                        RichText::new(t.btn_preview_token())
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(BG_ELEVATED);
+                    if ui
+                        .add_enabled(
+                            !is_busy && !self.token_ui.import_token_input.trim().is_empty(),
+                            preview_btn,
+                        )
+                        .clicked()
+                    {
+                        let pass = self.token_ui.import_master_passphrase.trim();
+                        self.worker.send(WorkerRequest::DecodeSetupToken {
+                            token: self.token_ui.import_token_input.clone(),
+                            master_passphrase: if pass.is_empty() {
+                                None
+                            } else {
+                                Some(pass.to_string())
+                            },
+                        });
+                    }
+
+                    if let Some(ref preview) = self.token_ui.decoded_preview {
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, SUCCESS))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Token v{} ({})",
+                                        preview.version,
+                                        if preview.encrypted {
+                                            "Encrypted"
+                                        } else {
+                                            "Plain"
+                                        }
+                                    ))
+                                    .strong()
+                                    .color(SUCCESS),
+                                );
+                                if let Some(ref vs) = preview.vault_summary {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• Cloud: {vs}{}",
+                                            if preview.has_vault_passphrase {
+                                                " + Passphrase"
+                                            } else {
+                                                ""
+                                            }
+                                        ))
+                                        .small(),
+                                    );
+                                }
+                                if preview.has_settings {
+                                    ui.label(RichText::new("• App Settings").small());
+                                }
+                                if preview.game_count > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• {} game(s): {}",
+                                            preview.game_count,
+                                            preview.game_names.join(", ")
+                                        ))
+                                        .small(),
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+                                ui.radio_value(
+                                    &mut self.token_ui.apply_mode,
+                                    TokenApplyMode::Merge,
+                                    t.token_mode_merge(),
+                                );
+                                ui.radio_value(
+                                    &mut self.token_ui.apply_mode,
+                                    TokenApplyMode::Overwrite,
+                                    t.token_mode_overwrite(),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+                        let apply_btn = egui::Button::new(
+                            RichText::new(t.btn_apply_token())
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(SUCCESS);
+                        if ui.add_enabled(!is_busy, apply_btn).clicked()
+                            && let Some(payload) = self.token_ui.decoded_payload.clone()
+                        {
+                            self.worker.send(WorkerRequest::ApplySetupToken {
+                                payload: Box::new(payload),
+                                mode: self.token_ui.apply_mode,
+                            });
+                        }
+                    }
+                });
+            });
+
+        if let Some((lvl, msg)) = toast_msg {
+            self.push_toast(lvl, msg);
+        }
     }
 
     fn render_schedule(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
+        let dev_mode = self.settings.developer_mode;
+
         theme::card_frame().show(ui, |ui| {
             ui.label(
-                RichText::new(t.schedule_title())
-                    .size(17.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
+                RichText::new(if dev_mode {
+                    t.schedule_title()
+                } else {
+                    t.nav_schedule()
+                })
+                .size(17.0)
+                .strong()
+                .color(TEXT_PRIMARY),
             );
-            ui.label(RichText::new(t.schedule_desc()).small().color(TEXT_MUTED));
+            ui.label(
+                RichText::new(if dev_mode {
+                    t.schedule_desc()
+                } else {
+                    t.schedule_simple_desc()
+                })
+                .small()
+                .color(TEXT_MUTED),
+            );
             ui.add_space(14.0);
 
             if let Some(ref st) = self.schedule_status {
@@ -1282,7 +1939,11 @@ impl SaveManagerApp {
                     ui.label(RichText::new(t.schedule_status_label()).strong());
                     theme::chip(
                         ui,
-                        if is_active { "ACTIVE" } else { "INACTIVE" },
+                        if is_active {
+                            t.pick("ĐANG BẬT", "ACTIVE")
+                        } else {
+                            t.pick("ĐANG TẮT", "INACTIVE")
+                        },
                         if is_active {
                             Color32::from_rgb(6, 78, 59)
                         } else {
@@ -1290,32 +1951,45 @@ impl SaveManagerApp {
                         },
                         if is_active { SUCCESS } else { TEXT_MUTED },
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "enabled: {} | active: {} | interval: {}",
-                            st.systemd_enabled,
-                            st.systemd_active,
-                            st.interval_hours
-                                .map(|h| format!("{h}h"))
-                                .unwrap_or_else(|| "-".to_string())
-                        ))
-                        .small()
-                        .color(TEXT_MUTED),
-                    );
+                    if dev_mode {
+                        ui.label(
+                            RichText::new(format!(
+                                "enabled: {} | active: {} | interval: {}",
+                                st.systemd_enabled,
+                                st.systemd_active,
+                                st.interval_hours
+                                    .map(|h| format!("{h}h"))
+                                    .unwrap_or_else(|| "-".to_string())
+                            ))
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                    } else if is_active
+                        && let Some(h) = st.interval_hours
+                    {
+                        let interval_text = match self.settings.language {
+                            Language::Vi => format!("Mỗi {h} giờ"),
+                            Language::En => format!("Every {h}h"),
+                        };
+                        ui.label(RichText::new(interval_text).small().color(TEXT_MUTED));
+                    }
                 });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("Service: {}", st.service_path.display()))
-                        .monospace()
-                        .small()
-                        .color(TEXT_MUTED),
-                );
-                ui.label(
-                    RichText::new(format!("Timer:   {}", st.timer_path.display()))
-                        .monospace()
-                        .small()
-                        .color(TEXT_MUTED),
-                );
+
+                if dev_mode {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Service: {}", st.service_path.display()))
+                            .monospace()
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(format!("Timer:   {}", st.timer_path.display()))
+                            .monospace()
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                }
             }
 
             ui.add_space(14.0);
@@ -1333,20 +2007,22 @@ impl SaveManagerApp {
                         self.schedule_hours = preset;
                     }
                 }
-                ui.add_space(8.0);
-                ui.label(t.schedule_custom());
-                ui.add(
-                    egui::DragValue::new(&mut self.schedule_hours)
-                        .range(1..=168)
-                        .suffix("h"),
-                );
+                if dev_mode {
+                    ui.add_space(8.0);
+                    ui.label(t.schedule_custom());
+                    ui.add(
+                        egui::DragValue::new(&mut self.schedule_hours)
+                            .range(1..=168)
+                            .suffix("h"),
+                    );
+                }
             });
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let enable_text = match self.settings.language {
-                    Language::Vi => format!("Bật Timer (Mỗi {} giờ)", self.schedule_hours),
-                    Language::En => format!("Enable Timer (Every {}h)", self.schedule_hours),
+                    Language::Vi => format!("Bật tự động (Mỗi {} giờ)", self.schedule_hours),
+                    Language::En => format!("Enable Auto-Backup (Every {}h)", self.schedule_hours),
                 };
                 let enable_btn = egui::Button::new(
                     RichText::new(enable_text).strong().color(Color32::WHITE),
@@ -1364,19 +2040,106 @@ impl SaveManagerApp {
                     self.worker.send(WorkerRequest::DisableSchedule);
                 }
 
-                if ui
-                    .add_enabled(!self.is_busy(), egui::Button::new(t.btn_refresh()))
-                    .clicked()
+                if dev_mode
+                    && ui
+                        .add_enabled(!self.is_busy(), egui::Button::new(t.btn_refresh()))
+                        .clicked()
                 {
                     self.worker.send(WorkerRequest::RefreshSchedule);
                 }
             });
         });
+
+        let custom_scheduled: Vec<(String, String, Option<u32>, bool)> = self
+            .games
+            .iter()
+            .filter(|g| g.entry.schedule_interval_hours.is_some() || g.entry.backup_on_exit)
+            .map(|g| {
+                (
+                    g.entry.id.clone(),
+                    g.entry.name.clone(),
+                    g.entry.schedule_interval_hours,
+                    g.entry.backup_on_exit,
+                )
+            })
+            .collect();
+
+        ui.add_space(12.0);
+        let mut open_gid: Option<String> = None;
+        theme::card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new(t.pick("Lịch riêng từng game", "Per-Game Schedules"))
+                    .size(15.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            if custom_scheduled.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t.pick(
+                        "Tất cả game đang dùng chung lịch ở trên. Bạn có thể đặt lịch riêng hoặc bật backup khi tắt game trong Cài đặt của từng game.",
+                        "All games currently follow the global schedule above. You can set a custom schedule or Backup on Exit inside each game's Settings.",
+                    ))
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+            } else {
+                ui.add_space(6.0);
+                for (gid, gname, hours_opt, on_exit) in custom_scheduled {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&gname).strong().color(TEXT_PRIMARY));
+                        if let Some(hours) = hours_opt {
+                            let label = if hours == 0 {
+                                t.pick("Đã tắt lịch", "Schedule off").to_string()
+                            } else {
+                                match self.settings.language {
+                                    Language::Vi => format!("Mỗi {hours} giờ"),
+                                    Language::En => format!("Every {hours}h"),
+                                }
+                            };
+                            theme::chip(
+                                ui,
+                                &label,
+                                if hours == 0 {
+                                    BG_ELEVATED
+                                } else {
+                                    Color32::from_rgb(12, 74, 110)
+                                },
+                                if hours == 0 { TEXT_MUTED } else { INFO },
+                            );
+                        }
+                        if on_exit {
+                            theme::chip(
+                                ui,
+                                t.pick("Khi tắt game", "On Exit"),
+                                Color32::from_rgb(6, 78, 59),
+                                SUCCESS,
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button(t.pick("Chỉnh sửa", "Edit")).clicked() {
+                                open_gid = Some(gid);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+
+        if let Some(gid) = open_gid {
+            self.open_game_detail(&gid);
+            if let Some(ref mut page) = self.detail_page {
+                page.sub_tab = crate::state::GameDetailSubTab::Settings;
+            }
+        }
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
         let mut changed = false;
+        let mut just_enabled_dev = false;
+        let dev_mode = self.settings.developer_mode;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             theme::card_frame().show(ui, |ui| {
@@ -1446,30 +2209,6 @@ impl SaveManagerApp {
                         });
                         ui.end_row();
 
-                        ui.label(t.settings_default_max_backups());
-                        let old_max = self.settings.default_max_backups;
-                        ui.add(
-                            egui::DragValue::new(&mut self.settings.default_max_backups)
-                                .range(1..=50),
-                        );
-                        if self.settings.default_max_backups != old_max {
-                            changed = true;
-                        }
-                        ui.end_row();
-
-                        ui.label(t.settings_default_ignores());
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.settings_ignores_draft)
-                                .desired_width(300.0)
-                                .hint_text("*.log, *.tmp"),
-                        );
-                        if resp.lost_focus() {
-                            self.settings.default_ignore_patterns =
-                                parse_ignore_csv(&self.settings_ignores_draft);
-                            changed = true;
-                        }
-                        ui.end_row();
-
                         ui.label("");
                         if ui
                             .checkbox(
@@ -1493,14 +2232,118 @@ impl SaveManagerApp {
                             changed = true;
                         }
                         ui.end_row();
+
+                        if dev_mode {
+                            ui.label(t.settings_default_max_backups());
+                            let old_max = self.settings.default_max_backups;
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.default_max_backups)
+                                    .range(1..=50),
+                            );
+                            if self.settings.default_max_backups != old_max {
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(t.settings_default_ignores());
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_ignores_draft)
+                                    .desired_width(300.0)
+                                    .hint_text("*.log, *.tmp"),
+                            );
+                            if resp.lost_focus() {
+                                self.settings.default_ignore_patterns =
+                                    parse_ignore_csv(&self.settings_ignores_draft);
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(t.settings_gh_client_id());
+                            let gh_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_gh_client_id_draft)
+                                    .desired_width(300.0)
+                                    .hint_text("Ov23li... (GitHub OAuth App)"),
+                            );
+                            if gh_resp.lost_focus() {
+                                let trimmed = self.settings_gh_client_id_draft.trim();
+                                self.settings.github_oauth_client_id = if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_string())
+                                };
+                                changed = true;
+                            }
+                            ui.end_row();
+                        }
                     });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.vertical(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.settings.developer_mode,
+                            RichText::new(t.settings_dev_mode_label())
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                        if self.settings.developer_mode {
+                            just_enabled_dev = true;
+                        }
+                    }
+                    ui.label(
+                        RichText::new(t.settings_dev_mode_desc())
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                });
             });
 
             if changed {
                 self.persist_settings();
             }
+            if just_enabled_dev {
+                self.mem_metrics = metrics::read_process_memory_metrics();
+                self.worker.send(WorkerRequest::RefreshMetrics);
+            }
 
             ui.add_space(12.0);
+
+            if !self.settings.developer_mode {
+                let m = &self.storage_metrics;
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(t.metrics_backups_label())
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  •  {} games",
+                                    format_bytes(m.backups_bytes),
+                                    m.total_games
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(t.btn_open_data_folder()).clicked() {
+                                self.worker.send(WorkerRequest::OpenDataFolder);
+                            }
+                        });
+                    });
+                });
+                return;
+            }
 
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1697,19 +2540,23 @@ impl SaveManagerApp {
                         });
                         ui.end_row();
 
-                        ui.label(t.label_max_backups());
-                        ui.add(
-                            egui::DragValue::new(&mut self.add_modal.max_backups).range(1..=50),
-                        );
-                        ui.end_row();
+                        if self.settings.developer_mode {
+                            ui.label(t.label_max_backups());
+                            ui.add(
+                                egui::DragValue::new(&mut self.add_modal.max_backups).range(1..=50),
+                            );
+                            ui.end_row();
 
-                        ui.label(t.label_ignore_patterns());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.add_modal.ignore_patterns_text)
+                            ui.label(t.label_ignore_patterns());
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.add_modal.ignore_patterns_text,
+                                )
                                 .desired_width(330.0)
                                 .hint_text("*.log, *.tmp"),
-                        );
-                        ui.end_row();
+                            );
+                            ui.end_row();
+                        }
                     });
 
                 ui.add_space(12.0);
@@ -1986,6 +2833,7 @@ impl eframe::App for SaveManagerApp {
         let mut copied_toast: Option<String> = None;
         let mut detail_actions: Option<detail_view::DetailViewActions> = None;
         let mut detail_missing = false;
+        let mut enable_dev_mode = false;
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_DEEP).inner_margin(Margin::same(20)))
@@ -1994,11 +2842,14 @@ impl eframe::App for SaveManagerApp {
                 ActiveTab::GameDetail(gid) => {
                     let is_busy = self.is_busy();
                     if let Some(summary) = self.games.iter().find(|g| g.entry.id == gid).cloned() {
+                        let auto_sync_default = self.settings.auto_sync_on_manual_backup;
                         let page = self
                             .detail_page
-                            .get_or_insert_with(|| GameDetailPageState::from_summary(&summary));
+                            .get_or_insert_with(|| {
+                                GameDetailPageState::from_summary(&summary, auto_sync_default)
+                            });
                         if page.game_id != gid {
-                            *page = GameDetailPageState::from_summary(&summary);
+                            *page = GameDetailPageState::from_summary(&summary, auto_sync_default);
                         }
                         let acts = detail_view::render_game_detail_page(
                             ui,
@@ -2009,6 +2860,7 @@ impl eframe::App for SaveManagerApp {
                             &mut self.cover_cache,
                             is_busy,
                             self.settings.auto_fetch_steam_covers,
+                            self.settings.developer_mode,
                             self.settings.language,
                         );
                         detail_actions = Some(acts);
@@ -2018,11 +2870,22 @@ impl eframe::App for SaveManagerApp {
                 }
                 ActiveTab::CloudVault => self.render_cloud_vault(ui),
                 ActiveTab::Schedule => self.render_schedule(ui),
-                ActiveTab::Guides => {
-                    guides::render_guides(ui, self.settings.language, &mut copied_toast)
-                }
+                ActiveTab::Guides => guides::render_guides(
+                    ui,
+                    self.settings.language,
+                    self.settings.developer_mode,
+                    &mut copied_toast,
+                    &mut enable_dev_mode,
+                ),
                 ActiveTab::Settings => self.render_settings(ui),
             });
+
+        if enable_dev_mode {
+            self.settings.developer_mode = true;
+            self.persist_settings();
+            self.mem_metrics = metrics::read_process_memory_metrics();
+            self.worker.send(WorkerRequest::RefreshMetrics);
+        }
 
         if detail_missing {
             self.active_tab = ActiveTab::Library;

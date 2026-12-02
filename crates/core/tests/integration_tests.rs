@@ -1,13 +1,15 @@
 use std::fs;
 use std::path::Path;
 
-use save_manager_core::archive::{copy_path_recursive, extract_archive};
-use save_manager_core::crypto;
-use save_manager_core::metrics;
-use save_manager_core::storage::{CloudStorage, GitHubStorage, OpendalStorage};
-use save_manager_core::{
-    AppConfig, AppPaths, AppSettings, BackupOutcome, GameStatus, Language, SaveManager,
-    SaveManagerError, ViewMode, scheduler, vault,
+use meosave_manager_core::archive::{copy_path_recursive, extract_archive};
+use meosave_manager_core::crypto;
+use meosave_manager_core::metrics;
+use meosave_manager_core::setup_token;
+use meosave_manager_core::storage::{CloudStorage, GitHubStorage, OpendalStorage};
+use meosave_manager_core::{
+    AppConfig, AppPaths, AppSettings, BackupOutcome, CloudBackendConfig, EncryptionConfig,
+    GameStatus, Language, SaveManager, SaveManagerError, TokenApplyMode, TokenExportOptions,
+    VaultConfig, ViewMode, scheduler, vault,
 };
 use tempfile::TempDir;
 
@@ -22,7 +24,6 @@ fn create_complex_save_dir(dir: &Path) {
     fs::write(dir.join("slot1/save.sav"), b"LEVEL=42;GOLD=9999").unwrap();
     fs::write(dir.join("slot1/world/chunk_0.bin"), vec![0xAB; 4096]).unwrap();
 
-    // Ignored files & directories
     fs::write(dir.join("debug.log"), b"verbose log output").unwrap();
     fs::write(dir.join("slot1/crash.tmp"), b"temp dump").unwrap();
     fs::write(dir.join("cache/shaders/dxvk.bin"), b"cached shader").unwrap();
@@ -49,7 +50,6 @@ fn test_add_single_file_and_complex_dir_with_ignores_and_0600_config() {
     let paths = AppPaths::from_root(home.path());
     let mgr = SaveManager::with_paths(paths.clone());
 
-    // 1. Single file game
     let single_file = home.path().join("games/celeste/0.celeste");
     fs::create_dir_all(single_file.parent().unwrap()).unwrap();
     fs::write(&single_file, b"<SaveData><Strawberries>175</Strawberries></SaveData>").unwrap();
@@ -62,7 +62,6 @@ fn test_add_single_file_and_complex_dir_with_ignores_and_0600_config() {
     assert_eq!(g_file.max_backups, 5);
     assert_eq!(g_file.status(), GameStatus::Linked);
 
-    // 2. Complex directory game with ignore patterns
     let complex_dir = home.path().join("games/hollow-knight");
     create_complex_save_dir(&complex_dir);
 
@@ -78,7 +77,6 @@ fn test_add_single_file_and_complex_dir_with_ignores_and_0600_config() {
     assert!(g_dir.is_dir);
     assert_eq!(g_dir.max_backups, 4);
 
-    // Verify config.json is in XDG path and has strict 0600 permissions on Unix.
     let cfg_path = paths.config_file();
     assert!(cfg_path.exists());
     #[cfg(unix)]
@@ -87,7 +85,6 @@ fn test_add_single_file_and_complex_dir_with_ignores_and_0600_config() {
         assert_eq!(mode, 0o600, "config.json must have 0600 permissions");
     }
 
-    // Back up complex dir and verify ignored files are excluded from archive.
     let outcome = mgr.backup_game("hollow-knight").unwrap();
     let archive_path = match outcome {
         BackupOutcome::Created { archive_path, .. } => archive_path,
@@ -122,21 +119,18 @@ fn test_blake3_deduplication_skips_unchanged_and_ignored_edits() {
     )
     .unwrap();
 
-    // First backup must succeed.
     let first = mgr.backup_game("elden-ring").unwrap();
     let first_hash = match first {
         BackupOutcome::Created { version, .. } => version.hash,
         other => panic!("expected Created on first backup, got {other:?}"),
     };
 
-    // Second consecutive backup with unchanged files must be skipped.
     let second = mgr.backup_game("elden-ring").unwrap();
     match second {
         BackupOutcome::SkippedUnchanged { hash, .. } => assert_eq!(hash, first_hash),
         other => panic!("expected SkippedUnchanged on second backup, got {other:?}"),
     }
 
-    // Modifying ONLY ignored files must still skip backup.
     fs::write(save_dir.join("debug.log"), b"completely different log content").unwrap();
     fs::write(save_dir.join("new_temp.tmp"), b"new temp file").unwrap();
     fs::write(save_dir.join("cache/shaders/new.bin"), b"new shader").unwrap();
@@ -144,7 +138,6 @@ fn test_blake3_deduplication_skips_unchanged_and_ignored_edits() {
     let third = mgr.backup_game("elden-ring").unwrap();
     assert!(matches!(third, BackupOutcome::SkippedUnchanged { .. }));
 
-    // Modifying a real save file must trigger a new backup.
     fs::write(save_dir.join("slot1/save.sav"), b"LEVEL=43;GOLD=12000").unwrap();
     let fourth = mgr.backup_game("elden-ring").unwrap();
     match fourth {
@@ -182,7 +175,6 @@ async fn test_rolling_backup_keeps_exact_max_backups_local_and_cloud() {
             .unwrap();
     }
 
-    // Exactly the 3 newest backups must remain locally (versions 3, 4, 5).
     let expected_kept = &created_timestamps[2..5];
     let summaries = mgr.list_games().unwrap();
     let local_ts: Vec<String> = summaries[0]
@@ -199,7 +191,6 @@ async fn test_rolling_backup_keeps_exact_max_backups_local_and_cloud() {
         .count();
     assert_eq!(local_archive_count, 3);
 
-    // Exactly the 3 newest backups must remain on cloud storage and in manifest.json.
     let manifest = vault::fetch_manifest(&cloud, "main-vault")
         .await
         .unwrap()
@@ -214,7 +205,6 @@ async fn test_rolling_backup_keeps_exact_max_backups_local_and_cloud() {
     let remote_files = cloud.list("vault/main-vault/saves/hades/").await.unwrap();
     assert_eq!(remote_files.len(), 3);
 
-    // Restore specific kept version (#3) and verify content.
     mgr.restore_game_with_storage("hades", Some(&expected_kept[0]), None, None, None)
         .await
         .unwrap();
@@ -239,18 +229,15 @@ async fn test_tar_zst_permissions_safe_restore_and_exdev_fallback_copy() {
     .unwrap();
     mgr.backup_game("stardew-valley").unwrap();
 
-    // Corrupt existing save directory before restoring.
     fs::write(save_dir.join("profile.dat"), b"CORRUPTED_DATA").unwrap();
     fs::write(save_dir.join("stray_file.txt"), b"should disappear on restore").unwrap();
     fs::remove_file(save_dir.join("slot1/save.sav")).unwrap();
 
-    // Safe Restore.
     let restore = mgr
         .restore_game_with_storage("stardew-valley", None, None, None, None)
         .await
         .unwrap();
 
-    // 1. Verify original contents and permissions are restored 100%, and stray file is gone.
     assert_eq!(
         fs::read(save_dir.join("profile.dat")).unwrap(),
         b"PROFILE_V1_BINARY\x00\x01\x02\xFF"
@@ -293,8 +280,6 @@ async fn test_tar_zst_permissions_safe_restore_and_exdev_fallback_copy() {
         );
     }
 
-    // 2. Verify safety snapshot was stored in separate `safety-snapshots/` dir (not `backups/`),
-    //    and contains the pre-restore state (`CORRUPTED_DATA` + `stray_file.txt`).
     let snap_path = restore
         .safety_snapshot
         .expect("safety snapshot should be created");
@@ -313,7 +298,6 @@ async fn test_tar_zst_permissions_safe_restore_and_exdev_fallback_copy() {
         b"should disappear on restore"
     );
 
-    // 3. Verify EXDEV fallback recursive copy preserves content & Unix permissions.
     let copy_dst_root = TempDir::new().unwrap();
     let copy_dst = copy_dst_root.path().join("copied_save");
     copy_path_recursive(&save_dir, &copy_dst).unwrap();
@@ -366,7 +350,6 @@ async fn test_optional_aes_gcm_argon2_cloud_encryption_roundtrip() {
         .await
         .unwrap();
 
-    // Verify raw cloud payload is genuinely encrypted (SMENC01 header, not readable as zstd).
     let manifest = vault::fetch_manifest(&cloud, "encrypted-vault")
         .await
         .unwrap()
@@ -386,14 +369,12 @@ async fn test_optional_aes_gcm_argon2_cloud_encryption_roundtrip() {
     assert!(crypto::is_encrypted_payload(&remote_bytes));
     assert!(zstd::stream::decode_all(remote_bytes.as_slice()).is_err());
 
-    // Machine B pulls vault and links game.
     vault::pull_vault(&paths_b, &cloud, "encrypted-vault")
         .await
         .unwrap();
     let dest_b = machine_b_dir.path().join("restored/cyberpunk.dat");
     mgr_b.link_game("cyberpunk", &dest_b).unwrap();
 
-    // Wrong passphrase must fail cleanly with Crypto error.
     let wrong_err = mgr_b
         .restore_game_with_storage(
             "cyberpunk",
@@ -406,7 +387,6 @@ async fn test_optional_aes_gcm_argon2_cloud_encryption_roundtrip() {
         .unwrap_err();
     assert!(matches!(wrong_err, SaveManagerError::Crypto(_)));
 
-    // Missing passphrase must fail cleanly with Crypto error.
     let missing_err = mgr_b
         .restore_game_with_storage(
             "cyberpunk",
@@ -419,7 +399,6 @@ async fn test_optional_aes_gcm_argon2_cloud_encryption_roundtrip() {
         .unwrap_err();
     assert!(matches!(missing_err, SaveManagerError::Crypto(_)));
 
-    // Correct passphrase decrypts and restores 100%.
     let ok = mgr_b
         .restore_game_with_storage(
             "cyberpunk",
@@ -445,7 +424,6 @@ async fn run_cross_machine_sync_scenario(cloud: &dyn CloudStorage) {
     let mgr_a = SaveManager::with_paths(paths_a.clone());
     let mgr_b = SaveManager::with_paths(paths_b.clone());
 
-    // Machine A creates both a single-file game and a nested directory game.
     let file_a = machine_a.path().join("steam/terraria/player1.plr");
     fs::create_dir_all(file_a.parent().unwrap()).unwrap();
     fs::write(&file_a, b"TERRARIA_HERO_DATA_V9").unwrap();
@@ -472,14 +450,11 @@ async fn run_cross_machine_sync_scenario(cloud: &dyn CloudStorage) {
     assert_eq!(push_report.games_synced, 2);
     assert_eq!(push_report.uploaded_backups, 2);
 
-    // Machine B starts with completely empty config.
     assert!(mgr_b.list_games().unwrap().is_empty());
 
-    // Discover vault on cloud.
     let vaults = vault::list_vaults(cloud).await.unwrap();
     assert_eq!(vaults, vec!["steamdeck-vault".to_string()]);
 
-    // Pull vault -> all games arrive in `unlinked` state.
     let pull_report = vault::pull_vault(&paths_b, cloud, "steamdeck-vault")
         .await
         .unwrap();
@@ -493,14 +468,12 @@ async fn run_cross_machine_sync_scenario(cloud: &dyn CloudStorage) {
         assert!(g.entry.local_path.is_none());
     }
 
-    // Attempting restore while unlinked must return GameUnlinked.
     let unlinked_err = mgr_b
         .restore_game_with_storage("terraria", None, Some(cloud), Some("steamdeck-vault"), None)
         .await
         .unwrap_err();
     assert!(matches!(unlinked_err, SaveManagerError::GameUnlinked(_)));
 
-    // Link both games to brand-new non-existent paths on Machine B and restore.
     let new_file_b = machine_b.path().join("new_home/terraria/hero_restored.plr");
     let new_dir_b = machine_b.path().join("new_home/bg3_saves");
     mgr_b.link_game("terraria", &new_file_b).unwrap();
@@ -570,7 +543,6 @@ async fn test_vault_push_merges_existing_cloud_manifest_without_overwriting() {
     let mgr_b = SaveManager::with_paths(paths_b.clone());
     let cloud = OpendalStorage::memory().unwrap();
 
-    // Machine A pushes Game A.
     let save_a = machine_a.path().join("game_a.sav");
     fs::write(&save_a, b"SAVE_FROM_MACHINE_A").unwrap();
     mgr_a.add_game("Game A", &save_a, vec![], Some(5)).unwrap();
@@ -579,7 +551,6 @@ async fn test_vault_push_merges_existing_cloud_manifest_without_overwriting() {
         .await
         .unwrap();
 
-    // Machine B (independent config, does NOT know about Game A) pushes Game B.
     let save_b = machine_b.path().join("game_b.sav");
     fs::write(&save_b, b"SAVE_FROM_MACHINE_B").unwrap();
     mgr_b.add_game("Game B", &save_b, vec![], Some(5)).unwrap();
@@ -588,7 +559,6 @@ async fn test_vault_push_merges_existing_cloud_manifest_without_overwriting() {
         .await
         .unwrap();
 
-    // Manifest on cloud MUST contain BOTH Game A and Game B.
     let manifest = vault::fetch_manifest(&cloud, "shared-vault")
         .await
         .unwrap()
@@ -604,9 +574,8 @@ fn test_systemd_unit_and_timer_generation_immutable_safe() {
     let home = TempDir::new().unwrap();
     let paths = AppPaths::from_root(home.path());
 
-    // Create `~/.local/bin/save-manager-cli` so resolver picks it over `current_exe()`.
     fs::create_dir_all(&paths.local_bin_dir).unwrap();
-    let expected_bin = paths.local_bin_dir.join("save-manager-cli");
+    let expected_bin = paths.local_bin_dir.join("meosave-manager-cli");
     fs::write(&expected_bin, b"#!/bin/sh\n").unwrap();
 
     let units = scheduler::write_unit_files(&paths, 2, None).unwrap();
@@ -614,19 +583,17 @@ fn test_systemd_unit_and_timer_generation_immutable_safe() {
     assert!(units.timer_path.exists());
     assert_eq!(units.exec_binary, expected_bin);
 
-    // Validate .service syntax and zero hardcoded root read-only paths.
     assert!(units.service_content.contains("[Unit]"));
     assert!(units.service_content.contains("[Service]"));
     assert!(units.service_content.contains("Type=oneshot"));
     assert!(units.service_content.contains(&format!(
-        "ExecStart={} backup --all --sync",
+        "ExecStart={} backup --scheduled",
         expected_bin.display()
     )));
     assert!(!units.service_content.contains("/usr/"));
     assert!(!units.service_content.contains("/opt/"));
     assert!(!units.service_content.contains("/etc/"));
 
-    // Validate .timer syntax including OnBootSec=10min and Persistent=true.
     assert!(units.timer_content.contains("[Unit]"));
     assert!(units.timer_content.contains("[Timer]"));
     assert!(units.timer_content.contains("OnBootSec=10min"));
@@ -635,18 +602,16 @@ fn test_systemd_unit_and_timer_generation_immutable_safe() {
     assert!(units.timer_content.contains("[Install]"));
     assert!(units.timer_content.contains("WantedBy=timers.target"));
 
-    // Interval 0 must fail validation.
     let err = scheduler::write_unit_files(&paths, 0, None).unwrap_err();
     assert!(matches!(err, SaveManagerError::Schedule(_)));
 
-    // Verify AppImage mode generates `<AppImage> cli backup --all --sync`.
     let appimage_service = scheduler::generate_service_unit_with_mode(
-        Path::new("/home/gamer/Applications/SaveManager-x86_64.AppImage"),
+        Path::new("/home/gamer/Applications/meosave-manager-x86_64.AppImage"),
         true,
     )
     .unwrap();
     assert!(appimage_service.contains(
-        "ExecStart=/home/gamer/Applications/SaveManager-x86_64.AppImage cli backup --all --sync"
+        "ExecStart=/home/gamer/Applications/meosave-manager-x86_64.AppImage cli backup --scheduled"
     ));
 }
 
@@ -655,7 +620,6 @@ async fn test_github_backend_downloads_large_raw_binary_with_github_raw_header()
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    // 1.5 MiB binary payload (> GitHub's 1 MiB JSON base64 content limit).
     let expected_payload: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 251) as u8).collect();
     let payload_for_server = expected_payload.clone();
 
@@ -668,7 +632,6 @@ async fn test_github_backend_downloads_large_raw_binary_with_github_raw_header()
         let n = socket.read(&mut req_buf).await.unwrap();
         let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
 
-        // Assert GitHub raw Accept header & Bearer auth were sent.
         let lower = req_text.to_ascii_lowercase();
         assert!(
             lower.contains("accept: application/vnd.github.raw"),
@@ -709,7 +672,6 @@ async fn test_github_backend_downloads_large_raw_binary_with_github_raw_header()
 
 #[test]
 fn test_app_settings_backward_compat_and_persistence() {
-    // 1. Legacy Phase 1 config.json without `settings`, `steam_appid`, or `cover_path`.
     let legacy_json = r#"{
         "version": 1,
         "games": [
@@ -732,8 +694,9 @@ fn test_app_settings_backward_compat_and_persistence() {
     assert_eq!(parsed.games[0].steam_appid, None);
     assert_eq!(parsed.games[0].cover_path, None);
     assert_eq!(parsed.settings, AppSettings::default());
+    assert!(!parsed.settings.developer_mode);
+    assert_eq!(parsed.settings.github_oauth_client_id, None);
 
-    // 2. Persist updated AppSettings and verify roundtrip + 0600 permissions.
     let home = TempDir::new().unwrap();
     let paths = AppPaths::from_root(home.path());
     let mgr = SaveManager::with_paths(paths.clone());
@@ -745,6 +708,8 @@ fn test_app_settings_backward_compat_and_persistence() {
         default_ignore_patterns: vec!["*.bak".into(), "cache".into()],
         auto_sync_on_manual_backup: false,
         auto_fetch_steam_covers: false,
+        developer_mode: true,
+        github_oauth_client_id: Some("Ov23liTestClient".into()),
     };
     mgr.update_settings(custom.clone()).unwrap();
 
@@ -768,7 +733,6 @@ async fn test_storage_metrics_rss_and_cleanup_utilities() {
     let paths = AppPaths::from_root(home.path());
     let mgr = SaveManager::with_paths(paths.clone());
 
-    // Create a game, back it up, then trigger Safe Restore so a safety snapshot is created.
     let save_file = home.path().join("save.dat");
     fs::write(&save_file, b"GAME_SAVE_DATA_1234567890").unwrap();
     mgr.add_game("Metrics Game", &save_file, vec![], Some(5))
@@ -779,7 +743,6 @@ async fn test_storage_metrics_rss_and_cleanup_utilities() {
         .await
         .unwrap();
 
-    // Add a cached cover image.
     fs::create_dir_all(paths.covers_dir()).unwrap();
     fs::write(paths.game_cover_file("metrics-game"), vec![0xFF; 2048]).unwrap();
 
@@ -792,11 +755,9 @@ async fn test_storage_metrics_rss_and_cleanup_utilities() {
     assert_eq!(m.cover_files, 1);
     assert_eq!(m.covers_bytes, 2048);
 
-    // Real-time Linux `/proc/self/status` VmRSS must be readable and > 0.
     let rss = metrics::read_process_rss_bytes().expect("VmRSS should be readable on Linux");
     assert!(rss > 0);
 
-    // Clear cover cache and safety snapshots while leaving game backups untouched.
     let freed_covers = metrics::clear_cover_cache(&paths).unwrap();
     assert_eq!(freed_covers, 2048);
     let freed_snaps = metrics::clear_safety_snapshots(&paths).unwrap();
@@ -806,4 +767,254 @@ async fn test_storage_metrics_rss_and_cleanup_utilities() {
     assert_eq!(after.cover_files, 0);
     assert_eq!(after.safety_snapshot_files, 0);
     assert_eq!(after.total_backup_files, 1);
+}
+
+#[test]
+fn test_portable_setup_token_encrypted_and_plain_roundtrip() {
+    let home = TempDir::new().unwrap();
+    let mgr = SaveManager::with_paths(AppPaths::from_root(home.path()));
+
+    let save_file = home.path().join("hk.sav");
+    fs::write(&save_file, b"hk").unwrap();
+    mgr.add_game("Hollow Knight", &save_file, vec!["*.log".into()], Some(7))
+        .unwrap();
+    mgr.update_game_metadata("hollow-knight", None, None, None, Some(Some(367520)), None)
+        .unwrap();
+    mgr.set_vault_config(VaultConfig {
+        vault_name: "main-pc".into(),
+        backend: CloudBackendConfig::S3 {
+            endpoint: "https://acct123.r2.cloudflarestorage.com".into(),
+            region: "auto".into(),
+            bucket: "game-saves".into(),
+            access_key: "AKIA_TEST".into(),
+            secret_key: "SECRET_TEST".into(),
+            root_path: None,
+        },
+        encryption: EncryptionConfig {
+            enabled: true,
+            passphrase: Some("vault-secret-123".into()),
+        },
+    })
+    .unwrap();
+
+    let cfg = mgr.load_config().unwrap();
+    let opts = TokenExportOptions {
+        include_vault: true,
+        include_vault_passphrase: true,
+        include_settings: true,
+        include_games: true,
+    };
+
+    let enc_token = setup_token::export_setup_token(&cfg, &opts, Some("master-pass")).unwrap();
+    assert!(enc_token.starts_with("SMCFG1E."));
+    assert!(setup_token::is_token_encrypted(&enc_token).unwrap());
+    assert!(enc_token.len() < 1200, "token should stay compact");
+
+    assert!(matches!(
+        setup_token::decode_setup_token(&enc_token, None).unwrap_err(),
+        SaveManagerError::Crypto(_)
+    ));
+    assert!(matches!(
+        setup_token::decode_setup_token(&enc_token, Some("wrong")).unwrap_err(),
+        SaveManagerError::Crypto(_)
+    ));
+
+    let (payload, preview) =
+        setup_token::decode_setup_token(&enc_token, Some("master-pass")).unwrap();
+    assert!(preview.encrypted);
+    assert!(preview.has_vault_passphrase);
+    assert!(preview.has_settings);
+    assert_eq!(preview.game_count, 1);
+    assert_eq!(
+        preview.vault_summary.as_deref(),
+        Some("Cloudflare R2 (vault: main-pc)")
+    );
+    assert_eq!(payload.games[0].steam_appid, Some(367520));
+
+    let plain_opts = TokenExportOptions {
+        include_vault: true,
+        include_vault_passphrase: false,
+        include_settings: false,
+        include_games: false,
+    };
+    let plain_token = setup_token::export_setup_token(&cfg, &plain_opts, None).unwrap();
+    assert!(plain_token.starts_with("SMCFG1P."));
+    assert!(!setup_token::is_token_encrypted(&plain_token).unwrap());
+    let (plain_payload, plain_preview) =
+        setup_token::decode_setup_token(&plain_token, None).unwrap();
+    assert!(!plain_preview.has_vault_passphrase);
+    assert!(plain_payload.vault.unwrap().encryption.passphrase.is_none());
+}
+
+#[test]
+fn test_portable_setup_token_apply_merge_and_overwrite_0600() {
+    let machine_a = TempDir::new().unwrap();
+    let machine_b = TempDir::new().unwrap();
+    let mgr_a = SaveManager::with_paths(AppPaths::from_root(machine_a.path()));
+    let paths_b = AppPaths::from_root(machine_b.path());
+    let mgr_b = SaveManager::with_paths(paths_b.clone());
+
+    let save_a = machine_a.path().join("elden.sav");
+    fs::write(&save_a, b"er").unwrap();
+    mgr_a.add_game("Elden Ring", &save_a, vec![], Some(5)).unwrap();
+    mgr_a
+        .update_settings(AppSettings {
+            language: Language::En,
+            view_mode: ViewMode::List,
+            ..AppSettings::default()
+        })
+        .unwrap();
+
+    let save_b = machine_b.path().join("celeste.sav");
+    fs::write(&save_b, b"cel").unwrap();
+    mgr_b.add_game("Celeste", &save_b, vec![], Some(5)).unwrap();
+
+    let token = setup_token::export_setup_token(
+        &mgr_a.load_config().unwrap(),
+        &TokenExportOptions {
+            include_vault: false,
+            include_vault_passphrase: false,
+            include_settings: true,
+            include_games: true,
+        },
+        Some("sync-pass"),
+    )
+    .unwrap();
+
+    let (payload, _) = setup_token::decode_setup_token(&token, Some("sync-pass")).unwrap();
+
+    let report = setup_token::apply_setup_token(&paths_b, &payload, TokenApplyMode::Merge).unwrap();
+    assert!(report.applied_settings);
+    assert_eq!(report.added_games, 1);
+
+    let cfg_b = mgr_b.load_config().unwrap();
+    assert_eq!(cfg_b.settings.language, Language::En);
+    assert_eq!(cfg_b.games.len(), 2);
+    let celeste = cfg_b.games.iter().find(|g| g.id == "celeste").unwrap();
+    let elden = cfg_b.games.iter().find(|g| g.id == "elden-ring").unwrap();
+    assert!(celeste.is_linked());
+    assert!(!elden.is_linked());
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(paths_b.config_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    setup_token::apply_setup_token(&paths_b, &payload, TokenApplyMode::Overwrite).unwrap();
+    let cfg_b_after = mgr_b.load_config().unwrap();
+    assert_eq!(cfg_b_after.games.len(), 1);
+    assert_eq!(cfg_b_after.games[0].id, "elden-ring");
+    assert!(!cfg_b_after.games[0].is_linked());
+}
+
+#[tokio::test]
+async fn test_github_repo_quota_and_client_id_resolution() {
+    use meosave_manager_core::{GITHUB_RECOMMENDED_LIMIT_BYTES, GitHubStorage, github_auth};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    assert_eq!(
+        github_auth::resolve_client_id(None),
+        Some(github_auth::DEFAULT_GITHUB_CLIENT_ID.to_string())
+    );
+    assert_eq!(
+        github_auth::resolve_client_id(Some("  Ov23liCustom  ")),
+        Some("Ov23liCustom".to_string())
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.contains("/git/trees/") {
+                r#"{"tree":[{"path":"vault/default/saves/g/1.tar.zst","type":"blob","size":26214400}]}"#
+            } else {
+                r#"{"size":0}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let storage = GitHubStorage::with_api_base(
+        "gho_test_token",
+        "meohunter",
+        "meosave-manager-vault",
+        "main",
+        format!("http://{addr}"),
+    )
+    .unwrap();
+
+    let quota = storage.fetch_repo_quota().await.unwrap();
+    server.await.unwrap();
+
+    assert_eq!(quota.repo_full_name, "meohunter/meosave-manager-vault");
+    assert_eq!(quota.used_bytes, 25 * 1024 * 1024);
+    assert_eq!(quota.recommended_limit_bytes, GITHUB_RECOMMENDED_LIMIT_BYTES);
+    assert!((quota.used_mb() - 25.0).abs() < 0.01);
+    assert!((quota.remaining_mb() - 999.0).abs() < 0.01);
+    assert!((quota.usage_ratio() - (25.0 / 1024.0)).abs() < 0.001);
+}
+
+#[tokio::test]
+async fn test_per_game_schedule_auto_sync_and_cloud_orphan_pruning() {
+    let home = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(home.path());
+    let mgr = SaveManager::with_paths(paths.clone());
+
+    let save_a = home.path().join("a.sav");
+    let save_b = home.path().join("b.sav");
+    fs::write(&save_a, b"save-a-v1").unwrap();
+    fs::write(&save_b, b"save-b-v1").unwrap();
+
+    mgr.add_game("Game A", &save_a, vec![], Some(2)).unwrap();
+    mgr.add_game("Game B", &save_b, vec![], Some(2)).unwrap();
+
+    mgr.update_game_sync_and_schedule("game-a", Some(false), Some(6), true, Some("gamea.exe".into()))
+        .unwrap();
+    mgr.update_game_sync_and_schedule("game-b", Some(true), Some(0), false, None)
+        .unwrap();
+
+    let run1 = mgr.backup_scheduled().unwrap();
+    assert_eq!(run1.len(), 1);
+    assert!(!run1[0].1); // auto_sync = false
+
+    let run2 = mgr.backup_scheduled().unwrap();
+    assert!(run2.is_empty());
+
+    let cloud = OpendalStorage::memory().unwrap();
+    cloud
+        .put(
+            "vault/default/saves/game-a/20200101T000000000Z.tar.zst",
+            b"orphan".to_vec(),
+        )
+        .await
+        .unwrap();
+
+    fs::write(&save_a, b"save-a-v2").unwrap();
+    mgr.backup_game("game-a").unwrap();
+    fs::write(&save_a, b"save-a-v3").unwrap();
+    mgr.backup_game("game-a").unwrap();
+
+    let report = vault::push_vault(&paths, &cloud, "default", Some("game-a"), None)
+        .await
+        .unwrap();
+    assert!(report.pruned_remote_backups >= 1);
+
+    let remote_files = cloud.list("vault/default/saves/game-a/").await.unwrap();
+    assert_eq!(remote_files.len(), 2);
 }

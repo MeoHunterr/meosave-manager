@@ -11,8 +11,8 @@ pub const DEFAULT_MAX_BACKUPS: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
-    #[default]
     Vi,
+    #[default]
     En,
 }
 
@@ -38,6 +38,10 @@ pub struct AppSettings {
     pub auto_sync_on_manual_backup: bool,
     #[serde(default = "default_true")]
     pub auto_fetch_steam_covers: bool,
+    #[serde(default)]
+    pub developer_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_oauth_client_id: Option<String>,
 }
 
 fn default_ignore_patterns() -> Vec<String> {
@@ -57,6 +61,8 @@ impl Default for AppSettings {
             default_ignore_patterns: default_ignore_patterns(),
             auto_sync_on_manual_backup: true,
             auto_fetch_steam_covers: true,
+            developer_mode: false,
+            github_oauth_client_id: None,
         }
     }
 }
@@ -136,6 +142,18 @@ pub struct GameEntry {
     /// Optional cached cover image path (Steam cover or user-selected local image).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_path: Option<PathBuf>,
+    /// Per-game cloud auto-push override (`None` = follow global `auto_sync_on_manual_backup`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sync: Option<bool>,
+    /// Per-game schedule interval in hours (`None` = follow global schedule, `Some(0)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_interval_hours: Option<u32>,
+    /// Automatically back up (and auto-sync if enabled) whenever this game exits.
+    #[serde(default)]
+    pub backup_on_exit: bool,
+    /// Optional process/executable name to watch for `backup_on_exit` (auto-detected via `steam_appid` if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
 }
 
 impl GameEntry {
@@ -148,6 +166,24 @@ impl GameEntry {
             GameStatus::Linked
         } else {
             GameStatus::Unlinked
+        }
+    }
+
+    pub fn effective_auto_sync(&self, global_auto_sync: bool) -> bool {
+        self.auto_sync.unwrap_or(global_auto_sync)
+    }
+
+    pub fn is_due_for_scheduled_backup(&self, now: DateTime<Utc>) -> bool {
+        match self.schedule_interval_hours {
+            Some(0) => false,
+            None => true,
+            Some(hours) => match self.last_backup_at {
+                None => true,
+                Some(last) => {
+                    let due_secs = (hours as i64 * 3600).saturating_sub(120);
+                    now.signed_duration_since(last).num_seconds() >= due_secs
+                }
+            },
         }
     }
 }

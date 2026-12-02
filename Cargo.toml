@@ -7,12 +7,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-save-manager-core = { path = "crates/core" }
+meosave-manager-core = { path = "crates/core" }
 
 # Async & Traits
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "time"] }
@@ -41,7 +41,7 @@ opendal = { version = "0.59", default-features = false, features = [
     "services-memory",
     "services-fs",
 ] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query", "form"] }
 
 # Optional Cloud Encryption (Pure Rust AEAD + Argon2id)
 aes-gcm = "0.10"

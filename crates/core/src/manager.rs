@@ -147,8 +147,30 @@ impl SaveManager {
         Ok(updated)
     }
 
-    /// Resolve effective encryption passphrase from explicit override, env var `SAVE_MANAGER_PASSPHRASE`,
-    /// or `config.json` (when encryption is enabled).
+    /// Update per-game cloud auto-push, per-game backup schedule, and backup-on-exit settings.
+    pub fn update_game_sync_and_schedule(
+        &self,
+        selector: &str,
+        auto_sync: Option<bool>,
+        schedule_interval_hours: Option<u32>,
+        backup_on_exit: bool,
+        process_name: Option<String>,
+    ) -> Result<GameEntry> {
+        let mut config = self.load_config()?;
+        let idx = find_game_index(&config.games, selector)?;
+        config.games[idx].auto_sync = auto_sync;
+        config.games[idx].schedule_interval_hours = schedule_interval_hours;
+        config.games[idx].backup_on_exit = backup_on_exit;
+        config.games[idx].process_name = process_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let updated = config.games[idx].clone();
+        self.save_config(&config)?;
+        Ok(updated)
+    }
+
+    /// Resolve effective encryption passphrase from explicit override, env var `MEOSAVE_PASSPHRASE`
+    /// (or `SAVE_MANAGER_PASSPHRASE`), or `config.json` (when encryption is enabled).
     pub fn resolve_passphrase(&self, explicit: Option<&str>) -> Result<Option<String>> {
         if let Some(p) = explicit
             && !p.is_empty()
@@ -162,10 +184,12 @@ impl SaveManager {
         if !vault.encryption.enabled {
             return Ok(None);
         }
-        if let Ok(env_pass) = std::env::var("SAVE_MANAGER_PASSPHRASE")
-            && !env_pass.is_empty()
-        {
-            return Ok(Some(env_pass));
+        for key in ["MEOSAVE_PASSPHRASE", "SAVE_MANAGER_PASSPHRASE"] {
+            if let Ok(env_pass) = std::env::var(key)
+                && !env_pass.is_empty()
+            {
+                return Ok(Some(env_pass));
+            }
         }
         if let Some(cfg_pass) = vault.encryption.passphrase
             && !cfg_pass.is_empty()
@@ -173,7 +197,7 @@ impl SaveManager {
             return Ok(Some(cfg_pass));
         }
         Err(SaveManagerError::Crypto(
-            "Vault encryption is enabled, but no passphrase was provided (set SAVE_MANAGER_PASSPHRASE or configure a passphrase)".to_string(),
+            "Vault encryption is enabled, but no passphrase was provided (set MEOSAVE_PASSPHRASE or configure a passphrase)".to_string(),
         ))
     }
 
@@ -247,6 +271,10 @@ impl SaveManager {
             last_backup_at: None,
             steam_appid: None,
             cover_path: None,
+            auto_sync: None,
+            schedule_interval_hours: None,
+            backup_on_exit: false,
+            process_name: None,
         };
 
         config.games.push(entry.clone());
@@ -341,6 +369,25 @@ impl SaveManager {
         }
         self.save_config(&config)?;
         Ok(outcomes)
+    }
+
+    /// Back up linked games that are due according to their per-game schedule (or global schedule).
+    /// Returns `(outcome, should_auto_sync)` for each processed game.
+    pub fn backup_scheduled(&self) -> Result<Vec<(BackupOutcome, bool)>> {
+        let mut config = self.load_config()?;
+        let global_auto_sync = config.settings.auto_sync_on_manual_backup;
+        let now = Utc::now();
+        let mut results = Vec::new();
+        for game in &mut config.games {
+            if !game.is_linked() || !game.is_due_for_scheduled_backup(now) {
+                continue;
+            }
+            let should_sync = game.effective_auto_sync(global_auto_sync);
+            let outcome = self.backup_game_entry(game)?;
+            results.push((outcome, should_sync));
+        }
+        self.save_config(&config)?;
+        Ok(results)
     }
 
     fn backup_game_entry(&self, game: &mut GameEntry) -> Result<BackupOutcome> {
