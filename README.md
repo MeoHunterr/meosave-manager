@@ -3,7 +3,7 @@
 A lightweight, cross-distro Linux game save backup and cloud sync tool written in **Rust** — packaged as a **single portable AppImage** (GUI + CLI included) with zero OpenSSL and zero GTK3 dependencies. Works out of the box on Arch, Fedora, Debian/Ubuntu, Bazzite, Fedora Silverblue, and SteamOS.
 
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-blue)](#)
-[![Format](https://img.shields.io/badge/package-AppImage-success)](https://github.com/MeoHunterr/universal-savemanager/releases/latest)
+[![Format](https://img.shields.io/badge/package-AppImage-success)](https://github.com/MeoHunterr/meosave-manager/releases/latest)
 [![TLS](https://img.shields.io/badge/TLS-rustls%20(Zero%20OpenSSL)-informational)](#)
 [![Background](https://img.shields.io/badge/background-0MB%20RAM%20(systemd)-brightgreen)](#)
 
@@ -35,7 +35,7 @@ A lightweight, cross-distro Linux game save backup and cloud sync tool written i
 ## Installation & Quick Start
 
 ### 1. Download the AppImage
-1. Download `meosave-manager-x86_64.AppImage` from [**GitHub Releases**](https://github.com/MeoHunterr/universal-savemanager/releases/latest).
+1. Download `meosave-manager-x86_64.AppImage` from [**GitHub Releases**](https://github.com/MeoHunterr/meosave-manager/releases/latest).
 2. Make it executable and run:
    ```bash
    chmod +x meosave-manager-x86_64.AppImage
@@ -152,8 +152,8 @@ Requires **Rust >= 1.95** (`rustup`), `cmake`, `pkg-config`, `curl`, and Wayland
 </details>
 
 ```bash
-git clone https://github.com/MeoHunterr/universal-savemanager.git
-cd universal-savemanager
+git clone https://github.com/MeoHunterr/meosave-manager.git
+cd meosave-manager
 
 # Build release binaries and package dist/meosave-manager-x86_64.AppImage
 ./scripts/build-appimage.sh
