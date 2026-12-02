@@ -1,0 +1,19 @@
+[package]
+name = "save-manager-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight egui/eframe desktop GUI for Save Manager (Wayland/X11, xdg-portal, zero GTK3/OpenSSL)"
+
+[[bin]]
+name = "save-manager-gui"
+path = "src/main.rs"
+
+[dependencies]
+save-manager-core.workspace = true
+eframe.workspace = true
+egui-phosphor.workspace = true
+image.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+chrono.workspace = true

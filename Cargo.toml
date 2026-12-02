@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/cli",
+    "crates/gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+save-manager-core = { path = "crates/core" }
+
+# Async & Traits
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "time"] }
+async-trait = "0.1"
+
+# Serialization & Time & Errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+thiserror = "2"
+base64 = "0.22"
+
+# Hashing, Archiving & Compression
+blake3 = "1"
+tar = "0.4"
+zstd = "0.13"
+walkdir = "2"
+globset = "0.4"
+
+# Cloud Storage (Zero OpenSSL — pure rustls)
+opendal = { version = "0.59", default-features = false, features = [
+    "executors-tokio",
+    "http-transport-reqwest-rustls",
+    "services-s3",
+    "services-webdav",
+    "services-memory",
+    "services-fs",
+] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
+
+# Optional Cloud Encryption (Pure Rust AEAD + Argon2id)
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+
+# XDG, CLI & GUI (Zero GTK3 — pure xdg-portal + egui glow)
+directories = "6"
+clap = { version = "4", features = ["derive", "env"] }
+eframe = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+    "clipboard",
+] }
+egui-phosphor = "0.14"
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
