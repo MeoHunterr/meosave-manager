@@ -93,7 +93,12 @@ fn simple_step_card(ui: &mut egui::Ui, number: &str, title: &str, desc: &str) {
                 .corner_radius(egui::CornerRadius::same(14))
                 .inner_margin(egui::Margin::symmetric(10, 4))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(number).size(14.0).strong().color(Color32::WHITE));
+                    ui.label(
+                        RichText::new(number)
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
                 });
             ui.add_space(6.0);
             ui.vertical(|ui| {
@@ -165,8 +170,8 @@ fn render_developer_guides(ui: &mut egui::Ui, t: T, on_copied: &mut Option<Strin
                     "1. Open GitHub Settings > Developer settings > OAuth Apps > New OAuth App.",
                 ));
                 ui.label(t.pick(
-                    "2. Tick bật 'Enable Device Flow' > copy Client ID dán vào Cài đặt (Developer Mode) hoặc biến SAVE_MANAGER_GITHUB_CLIENT_ID.",
-                    "2. Enable 'Device Flow' > paste the Client ID into Settings (Developer Mode) or SAVE_MANAGER_GITHUB_CLIENT_ID.",
+                    "2. Tick bật 'Enable Device Flow' > copy Client ID dán vào Cài đặt (Developer Mode) hoặc biến MEOSAVE_GITHUB_CLIENT_ID.",
+                    "2. Enable 'Device Flow' > paste the Client ID into Settings (Developer Mode) or MEOSAVE_GITHUB_CLIENT_ID.",
                 ));
             });
 

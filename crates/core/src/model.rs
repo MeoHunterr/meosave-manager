@@ -250,7 +250,7 @@ pub struct VaultConfig {
     pub encryption: EncryptionConfig,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EncryptionConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -259,7 +259,19 @@ pub struct EncryptionConfig {
     pub passphrase: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for EncryptionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptionConfig")
+            .field("enabled", &self.enabled)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum CloudBackendConfig {
     S3 {
@@ -284,6 +296,53 @@ pub enum CloudBackendConfig {
         repo: String,
         branch: String,
     },
+}
+
+impl std::fmt::Debug for CloudBackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::S3 {
+                endpoint,
+                region,
+                bucket,
+                access_key,
+                root_path,
+                ..
+            } => f
+                .debug_struct("S3")
+                .field("endpoint", endpoint)
+                .field("region", region)
+                .field("bucket", bucket)
+                .field("access_key", access_key)
+                .field("secret_key", &"[REDACTED]")
+                .field("root_path", root_path)
+                .finish(),
+            Self::WebDav {
+                endpoint,
+                username,
+                root_path,
+                ..
+            } => f
+                .debug_struct("WebDav")
+                .field("endpoint", endpoint)
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .field("root_path", root_path)
+                .finish(),
+            Self::GitHub {
+                owner,
+                repo,
+                branch,
+                ..
+            } => f
+                .debug_struct("GitHub")
+                .field("token", &"[REDACTED]")
+                .field("owner", owner)
+                .field("repo", repo)
+                .field("branch", branch)
+                .finish(),
+        }
+    }
 }
 
 /// Format a UTC timestamp suitable for filenames and chronological sorting.

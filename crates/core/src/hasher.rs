@@ -75,7 +75,10 @@ pub fn collect_dir_entries(root: &Path, ignore_patterns: &[String]) -> Result<Ve
 
     for entry in walker {
         let entry = entry.map_err(|e| {
-            SaveManagerError::Archive(format!("Failed walking directory '{}': {e}", root.display()))
+            SaveManagerError::Archive(format!(
+                "Failed walking directory '{}': {e}",
+                root.display()
+            ))
         })?;
         if entry.depth() == 0 {
             continue;
@@ -92,11 +95,7 @@ pub fn collect_dir_entries(root: &Path, ignore_patterns: &[String]) -> Result<Ve
 }
 
 /// Compute a deterministic BLAKE3 hex hash for a single file or an entire directory (respecting `ignore_patterns`).
-pub fn compute_path_hash(
-    path: &Path,
-    is_dir: bool,
-    ignore_patterns: &[String],
-) -> Result<String> {
+pub fn compute_path_hash(path: &Path, is_dir: bool, ignore_patterns: &[String]) -> Result<String> {
     if !path.exists() {
         return Err(SaveManagerError::InvalidPath {
             path: path.to_path_buf(),

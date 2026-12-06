@@ -15,6 +15,7 @@ pub fn detect_running_games(games: &[GameEntry]) -> HashSet<String> {
         return HashSet::new();
     }
 
+    let self_pid = std::process::id().to_string();
     let mut running = HashSet::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return running;
@@ -25,7 +26,7 @@ pub fn detect_running_games(games: &[GameEntry]) -> HashSet<String> {
         let Some(name_str) = fname.to_str() else {
             continue;
         };
-        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) || name_str == self_pid {
             continue;
         }
 
@@ -34,23 +35,22 @@ pub fn detect_running_games(games: &[GameEntry]) -> HashSet<String> {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let cmdline = fs::read(pid_dir.join("cmdline"))
+        let argv: Vec<String> = fs::read(pid_dir.join("cmdline"))
             .ok()
             .map(|bytes| {
                 bytes
-                    .into_iter()
-                    .map(|b| if b == 0 { b' ' } else { b })
-                    .collect::<Vec<u8>>()
+                    .split(|&b| b == 0)
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| String::from_utf8_lossy(seg).to_ascii_lowercase())
+                    .collect()
             })
-            .and_then(|v| String::from_utf8(v).ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .unwrap_or_default();
 
         for game in &watched {
             if running.contains(&game.id) {
                 continue;
             }
-            if matches_process(game, &comm, &cmdline) {
+            if matches_process_argv(game, &comm, &argv) {
                 running.insert(game.id.clone());
             }
         }
@@ -70,19 +70,68 @@ pub fn has_watch_matcher(game: &GameEntry) -> bool {
         || game.steam_appid.is_some()
 }
 
-pub(crate) fn matches_process(game: &GameEntry, comm_lower: &str, cmdline_lower: &str) -> bool {
+pub(crate) fn matches_process_argv(
+    game: &GameEntry,
+    comm_lower: &str,
+    argv_lower: &[String],
+) -> bool {
     if let Some(ref proc_name) = game.process_name {
         let needle = proc_name.trim().to_ascii_lowercase();
-        if !needle.is_empty() && (comm_lower == needle || cmdline_lower.contains(&needle)) {
-            return true;
+        if !needle.is_empty() {
+            if comm_lower == needle {
+                return true;
+            }
+            // Check exact executable basename of argv entries (handles native binaries and Wine/Proton `.exe` args)
+            // without matching arbitrary substrings inside unrelated shell/browser command lines.
+            for (idx, arg) in argv_lower.iter().enumerate() {
+                if arg_basename(arg) == needle
+                    && (idx == 0 || looks_like_executable_path(arg, &needle))
+                {
+                    return true;
+                }
+            }
         }
     }
     if let Some(appid) = game.steam_appid {
         let appid_arg = format!("appid={appid}");
         let compat_seg = format!("compatdata/{appid}");
-        if cmdline_lower.contains(&appid_arg) || cmdline_lower.contains(&compat_seg) {
+        for arg in argv_lower {
+            if contains_bounded_token(arg, &appid_arg) || contains_bounded_token(arg, &compat_seg) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn arg_basename(arg: &str) -> &str {
+    arg.rsplit(['/', '\\']).next().unwrap_or(arg)
+}
+
+fn looks_like_executable_path(arg: &str, needle: &str) -> bool {
+    arg == needle
+        || arg.contains('/')
+        || arg.contains('\\')
+        || needle.ends_with(".exe")
+        || needle.ends_with(".x86_64")
+        || needle.ends_with(".bin")
+}
+
+/// Match `needle` in `haystack` ensuring the token is not followed by another digit
+/// (so `appid=123` never falsely matches `appid=1234`).
+fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let after = abs + needle.len();
+        let next_is_digit = haystack
+            .as_bytes()
+            .get(after)
+            .is_some_and(u8::is_ascii_digit);
+        if !next_is_digit {
             return true;
         }
+        start = after;
     }
     false
 }
@@ -115,24 +164,55 @@ mod tests {
     #[test]
     fn matches_by_process_name_or_steam_proton_cmdline() {
         let g1 = sample_game(Some("eldenring.exe"), None);
-        assert!(matches_process(
+        assert!(matches_process_argv(
             &g1,
             "eldenring.exe",
-            "z:\\games\\eldenring.exe"
+            &["z:\\games\\eldenring.exe".into()]
         ));
-        assert!(!matches_process(&g1, "bash", "/usr/bin/bash"));
+        assert!(matches_process_argv(
+            &g1,
+            "wine64-preloader",
+            &["wine64-preloader".into(), "z:\\games\\eldenring.exe".into()]
+        ));
+        assert!(!matches_process_argv(
+            &g1,
+            "bash",
+            &[
+                "/usr/bin/bash".into(),
+                "-c".into(),
+                "echo eldenring.exe".into()
+            ]
+        ));
 
         let g2 = sample_game(None, Some(1245620));
-        assert!(matches_process(
+        assert!(matches_process_argv(
             &g2,
             "reaper",
-            "/home/u/.steam/reaper steamlaunch appid=1245620 -- proton"
+            &[
+                "/home/u/.steam/reaper".into(),
+                "steamlaunch".into(),
+                "appid=1245620".into(),
+                "--".into(),
+                "proton".into()
+            ]
         ));
-        assert!(matches_process(
+        assert!(matches_process_argv(
             &g2,
             "wine64-preloader",
-            "steam_compat_data_path=/home/u/.local/share/steam/steamapps/compatdata/1245620"
+            &[
+                "steam_compat_data_path=/home/u/.local/share/steam/steamapps/compatdata/1245620"
+                    .into()
+            ]
         ));
-        assert!(!matches_process(&g2, "reaper", "appid=570"));
+        assert!(!matches_process_argv(
+            &g2,
+            "reaper",
+            &["appid=12456209".into()]
+        ));
+        assert!(!matches_process_argv(
+            &g2,
+            "wine64-preloader",
+            &["compatdata/12456201/pfx".into()]
+        ));
     }
 }

@@ -1,16 +1,20 @@
+use std::io::Read;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{load_config, save_config};
+use crate::config::update_config_locked;
 use crate::crypto;
 use crate::error::{Result, SaveManagerError};
 use crate::model::{AppConfig, AppSettings, CloudBackendConfig, GameEntry, VaultConfig};
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, validate_safe_id};
 
 pub const TOKEN_SCHEMA_VERSION: u32 = 1;
 const PREFIX_ENCRYPTED: &str = "SMCFG1E.";
 const PREFIX_PLAIN: &str = "SMCFG1P.";
+const MAX_TOKEN_CHARS: usize = 256 * 1024;
+const MAX_DECOMPRESSED_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenExportOptions {
@@ -162,12 +166,18 @@ pub fn export_setup_token(
     match master_passphrase {
         Some(pass) if !pass.is_empty() => {
             let encrypted = crypto::encrypt_bytes(&compressed, pass)?;
-            Ok(format!("{PREFIX_ENCRYPTED}{}", URL_SAFE_NO_PAD.encode(encrypted)))
+            Ok(format!(
+                "{PREFIX_ENCRYPTED}{}",
+                URL_SAFE_NO_PAD.encode(encrypted)
+            ))
         }
         Some(_) => Err(SaveManagerError::Crypto(
             "Master passphrase must not be empty".to_string(),
         )),
-        None => Ok(format!("{PREFIX_PLAIN}{}", URL_SAFE_NO_PAD.encode(compressed))),
+        None => Ok(format!(
+            "{PREFIX_PLAIN}{}",
+            URL_SAFE_NO_PAD.encode(compressed)
+        )),
     }
 }
 
@@ -177,6 +187,11 @@ pub fn decode_setup_token(
     master_passphrase: Option<&str>,
 ) -> Result<(PortableSetupPayload, TokenPreview)> {
     let trimmed = token.trim();
+    if trimmed.len() > MAX_TOKEN_CHARS {
+        return Err(SaveManagerError::Config(format!(
+            "Setup token exceeds maximum allowed size ({MAX_TOKEN_CHARS} bytes)"
+        )));
+    }
     let (encrypted, encoded) = if let Some(rest) = trimmed.strip_prefix(PREFIX_ENCRYPTED) {
         (true, rest)
     } else if let Some(rest) = trimmed.strip_prefix(PREFIX_PLAIN) {
@@ -202,12 +217,43 @@ pub fn decode_setup_token(
         raw_bytes
     };
 
-    let json_bytes = zstd::stream::decode_all(compressed.as_slice())
-        .map_err(|e| SaveManagerError::Archive(format!("Invalid compressed setup token: {e}")))?;
-
+    let json_bytes = decode_zstd_bounded(&compressed, MAX_DECOMPRESSED_BYTES)?;
     let payload: PortableSetupPayload = serde_json::from_slice(&json_bytes)?;
+    validate_payload(&payload)?;
     let preview = build_preview(&payload, encrypted);
     Ok((payload, preview))
+}
+
+fn decode_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| SaveManagerError::Archive(format!("Invalid compressed setup token: {e}")))?;
+    let mut out = Vec::new();
+    decoder
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| SaveManagerError::Archive(format!("Invalid compressed setup token: {e}")))?;
+    if out.len() > max_bytes {
+        return Err(SaveManagerError::Archive(format!(
+            "Setup token decompressed payload exceeds safety limit ({max_bytes} bytes)"
+        )));
+    }
+    Ok(out)
+}
+
+fn validate_payload(payload: &PortableSetupPayload) -> Result<()> {
+    if let Some(ref v) = payload.vault {
+        validate_safe_id(&v.vault_name, "vault_name")?;
+    }
+    for g in &payload.games {
+        validate_safe_id(&g.id, "game id")?;
+        if g.name.trim().is_empty() {
+            return Err(SaveManagerError::Config(
+                "Setup token contains a game entry with an empty name".to_string(),
+            ));
+        }
+        crate::hasher::build_ignore_matcher(&g.ignore_patterns)?;
+    }
+    Ok(())
 }
 
 /// Apply a decoded setup payload into local `config.json` (preserving `0600` permissions).
@@ -216,64 +262,30 @@ pub fn apply_setup_token(
     payload: &PortableSetupPayload,
     mode: TokenApplyMode,
 ) -> Result<TokenApplyReport> {
-    let mut config = load_config(paths)?;
+    validate_payload(payload)?;
+    update_config_locked(paths, |config| {
+        let mut applied_vault = false;
+        if let Some(ref v) = payload.vault {
+            config.vault = Some(v.clone());
+            applied_vault = true;
+        }
 
-    let mut applied_vault = false;
-    if let Some(ref v) = payload.vault {
-        config.vault = Some(v.clone());
-        applied_vault = true;
-    }
+        let mut applied_settings = false;
+        if let Some(ref s) = payload.settings {
+            config.settings = s.clone();
+            applied_settings = true;
+        }
 
-    let mut applied_settings = false;
-    if let Some(ref s) = payload.settings {
-        config.settings = s.clone();
-        applied_settings = true;
-    }
+        let mut added_games = 0usize;
+        let mut updated_games = 0usize;
 
-    let mut added_games = 0usize;
-    let mut updated_games = 0usize;
-
-    if !payload.games.is_empty() {
-        match mode {
-            TokenApplyMode::Overwrite => {
-                config.games = payload
-                    .games
-                    .iter()
-                    .map(|g| GameEntry {
-                        id: g.id.clone(),
-                        name: g.name.clone(),
-                        local_path: None,
-                        is_dir: g.is_dir,
-                        file_name: g.file_name.clone(),
-                        ignore_patterns: g.ignore_patterns.clone(),
-                        max_backups: g.max_backups.max(1),
-                        last_hash: None,
-                        last_backup_at: None,
-                        steam_appid: g.steam_appid,
-                        cover_path: None,
-                        auto_sync: None,
-                        schedule_interval_hours: None,
-                        backup_on_exit: false,
-                        process_name: None,
-                    })
-                    .collect();
-                added_games = config.games.len();
-            }
-            TokenApplyMode::Merge => {
-                for g in &payload.games {
-                    if let Some(existing) = config.games.iter_mut().find(|e| e.id == g.id) {
-                        existing.name = g.name.clone();
-                        existing.ignore_patterns = g.ignore_patterns.clone();
-                        existing.max_backups = g.max_backups.max(1);
-                        if existing.steam_appid.is_none() {
-                            existing.steam_appid = g.steam_appid;
-                        }
-                        if existing.file_name.is_none() {
-                            existing.file_name = g.file_name.clone();
-                        }
-                        updated_games += 1;
-                    } else {
-                        config.games.push(GameEntry {
+        if !payload.games.is_empty() {
+            match mode {
+                TokenApplyMode::Overwrite => {
+                    config.games = payload
+                        .games
+                        .iter()
+                        .map(|g| GameEntry {
                             id: g.id.clone(),
                             name: g.name.clone(),
                             local_path: None,
@@ -289,21 +301,54 @@ pub fn apply_setup_token(
                             schedule_interval_hours: None,
                             backup_on_exit: false,
                             process_name: None,
-                        });
-                        added_games += 1;
+                        })
+                        .collect();
+                    added_games = config.games.len();
+                }
+                TokenApplyMode::Merge => {
+                    for g in &payload.games {
+                        if let Some(existing) = config.games.iter_mut().find(|e| e.id == g.id) {
+                            existing.name = g.name.clone();
+                            existing.ignore_patterns = g.ignore_patterns.clone();
+                            existing.max_backups = g.max_backups.max(1);
+                            if existing.steam_appid.is_none() {
+                                existing.steam_appid = g.steam_appid;
+                            }
+                            if existing.file_name.is_none() {
+                                existing.file_name = g.file_name.clone();
+                            }
+                            updated_games += 1;
+                        } else {
+                            config.games.push(GameEntry {
+                                id: g.id.clone(),
+                                name: g.name.clone(),
+                                local_path: None,
+                                is_dir: g.is_dir,
+                                file_name: g.file_name.clone(),
+                                ignore_patterns: g.ignore_patterns.clone(),
+                                max_backups: g.max_backups.max(1),
+                                last_hash: None,
+                                last_backup_at: None,
+                                steam_appid: g.steam_appid,
+                                cover_path: None,
+                                auto_sync: None,
+                                schedule_interval_hours: None,
+                                backup_on_exit: false,
+                                process_name: None,
+                            });
+                            added_games += 1;
+                        }
                     }
                 }
             }
         }
-    }
 
-    save_config(paths, &config)?;
-
-    Ok(TokenApplyReport {
-        applied_vault,
-        applied_settings,
-        added_games,
-        updated_games,
+        Ok(TokenApplyReport {
+            applied_vault,
+            applied_settings,
+            added_games,
+            updated_games,
+        })
     })
 }
 
@@ -333,10 +378,12 @@ fn build_preview(payload: &PortableSetupPayload, encrypted: bool) -> TokenPrevie
         format!("{provider} (vault: {})", v.vault_name)
     });
 
-    let has_vault_passphrase = payload
-        .vault
-        .as_ref()
-        .is_some_and(|v| v.encryption.passphrase.as_deref().is_some_and(|p| !p.is_empty()));
+    let has_vault_passphrase = payload.vault.as_ref().is_some_and(|v| {
+        v.encryption
+            .passphrase
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+    });
 
     TokenPreview {
         version: payload.version,

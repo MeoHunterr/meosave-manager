@@ -12,12 +12,13 @@ use crate::cover_cache::CoverCache;
 use crate::i18n::T;
 use crate::state::{
     DeleteConfirmModal, GameDetailPageState, GameDetailSubTab, PickerPurpose, RestoreConfirmModal,
-    SteamAutocompleteState, SyncBadge, compute_sync_badge, format_bytes,
+    compute_sync_badge, format_bytes,
 };
 use crate::theme::{
     self, ACCENT, BG_CARD, BG_ELEVATED, BORDER_HOVER, BORDER_SUBTLE, DANGER, INFO, SUCCESS,
     TEXT_MUTED, TEXT_PRIMARY, WARN,
 };
+use crate::views::{badge_style, paint_cover_or_gradient, render_steam_dropdown};
 use crate::worker::WorkerRequest;
 
 #[derive(Default)]
@@ -54,7 +55,7 @@ pub fn render_game_detail_page(
             let banner_h = 196.0;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(banner_w, banner_h), Sense::hover());
 
-            paint_hero_banner(ui, rect, summary, covers_dir, cover_cache);
+            paint_cover_or_gradient(ui, rect, summary, covers_dir, cover_cache, false);
             paint_hero_gradient(ui.painter(), rect);
             ui.painter().rect_stroke(
                 rect,
@@ -74,8 +75,14 @@ pub fn render_game_detail_page(
             );
 
             let mut cursor_x = rect.left() + 20.0;
-            let (badge_label, badge_bg, badge_fg) = detail_badge_style(badge, t);
-            cursor_x = draw_banner_pill(ui.painter(), Pos2::new(cursor_x, badges_y), badge_label, badge_bg, badge_fg);
+            let (badge_label, badge_bg, badge_fg) = badge_style(badge, t);
+            cursor_x = draw_banner_pill(
+                ui.painter(),
+                Pos2::new(cursor_x, badges_y),
+                badge_label,
+                badge_bg,
+                badge_fg,
+            );
             cursor_x += 8.0;
 
             let type_label = if summary.entry.is_dir {
@@ -118,7 +125,11 @@ pub fn render_game_detail_page(
                 if sub_tab_btn(
                     ui,
                     settings_sel,
-                    &format!("{}  {}", icons::SLIDERS_HORIZONTAL, t.subtab_game_settings()),
+                    &format!(
+                        "{}  {}",
+                        icons::SLIDERS_HORIZONTAL,
+                        t.subtab_game_settings()
+                    ),
                 ) {
                     page.sub_tab = GameDetailSubTab::Settings;
                 }
@@ -214,9 +225,9 @@ fn render_backups_subtab(
                             .on_hover_text(t.btn_open_folder())
                             .clicked()
                         {
-                            actions.requests.push(WorkerRequest::OpenFolder {
-                                path: p.clone(),
-                            });
+                            actions
+                                .requests
+                                .push(WorkerRequest::OpenFolder { path: p.clone() });
                         }
                     } else if ui
                         .add_enabled(
@@ -244,9 +255,13 @@ fn render_backups_subtab(
 
     ui.add_space(8.0);
     ui.label(
-        RichText::new(format!("{}  {}", icons::SHIELD_CHECK, t.detail_safe_restore_note()))
-            .small()
-            .color(INFO),
+        RichText::new(format!(
+            "{}  {}",
+            icons::SHIELD_CHECK,
+            t.detail_safe_restore_note()
+        ))
+        .small()
+        .color(INFO),
     );
     ui.add_space(10.0);
 
@@ -282,16 +297,10 @@ fn render_backups_subtab(
                                     .color(TEXT_PRIMARY),
                             );
                             let (loc_text, loc_bg, loc_fg) = match (v.in_local, v.in_cloud) {
-                                (true, true) => (
-                                    "Local + Cloud",
-                                    Color32::from_rgb(6, 78, 59),
-                                    SUCCESS,
-                                ),
-                                (true, false) => (
-                                    "Local",
-                                    Color32::from_rgb(12, 74, 110),
-                                    INFO,
-                                ),
+                                (true, true) => {
+                                    ("Local + Cloud", Color32::from_rgb(6, 78, 59), SUCCESS)
+                                }
+                                (true, false) => ("Local", Color32::from_rgb(12, 74, 110), INFO),
                                 (false, true) => (
                                     "Cloud",
                                     Color32::from_rgb(49, 46, 129),
@@ -312,11 +321,8 @@ fn render_backups_subtab(
                         });
 
                         let meta_line = if developer_mode && !v.hash.is_empty() {
-                            format!(
-                                "{}  •  #{}",
-                                format_bytes(v.size_bytes),
-                                &v.hash[..10.min(v.hash.len())]
-                            )
+                            let short: String = v.hash.chars().take(10).collect();
+                            format!("{}  •  #{short}", format_bytes(v.size_bytes))
                         } else {
                             format_bytes(v.size_bytes)
                         };
@@ -393,7 +399,7 @@ fn render_game_settings_subtab(
                         page.steam.pending_query = page.edit_name.clone();
                         page.steam.last_edit_at = Some(Instant::now());
                     }
-                    render_inline_steam_dropdown(ui, &mut page.edit_name, &mut page.steam, t);
+                    render_steam_dropdown(ui, &mut page.edit_name, &mut page.steam, t, 120.0);
                 });
                 ui.end_row();
 
@@ -435,16 +441,13 @@ fn render_game_settings_subtab(
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| t.unlinked_path_hint().to_string());
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(path_str)
-                                .monospace()
-                                .small()
-                                .color(if summary.entry.is_linked() {
-                                    TEXT_PRIMARY
-                                } else {
-                                    WARN
-                                }),
-                        )
+                        egui::Label::new(RichText::new(path_str).monospace().small().color(
+                            if summary.entry.is_linked() {
+                                TEXT_PRIMARY
+                            } else {
+                                WARN
+                            },
+                        ))
                         .truncate(),
                     );
                     if ui
@@ -540,10 +543,8 @@ fn render_game_settings_subtab(
                                 .desired_width(360.0)
                                 .hint_text(hint),
                         );
-                        let launch_opt = format!(
-                            "meosave-manager-cli run {} -- %command%",
-                            summary.entry.id
-                        );
+                        let launch_opt =
+                            format!("meosave-manager-cli run {} -- %command%", summary.entry.id);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(t.pick(
@@ -574,10 +575,9 @@ fn render_game_settings_subtab(
             });
 
         ui.add_space(14.0);
-        let save_btn = egui::Button::new(
-            RichText::new(t.btn_save()).strong().color(Color32::WHITE),
-        )
-        .fill(ACCENT);
+        let save_btn =
+            egui::Button::new(RichText::new(t.btn_save()).strong().color(Color32::WHITE))
+                .fill(ACCENT);
         if ui.add_enabled(!is_busy, save_btn).clicked() {
             submit_save = true;
         }
@@ -633,7 +633,11 @@ fn render_game_settings_subtab(
                     .color(DANGER),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new(t.danger_zone_desc()).small().color(TEXT_MUTED));
+            ui.label(
+                RichText::new(t.danger_zone_desc())
+                    .small()
+                    .color(TEXT_MUTED),
+            );
             ui.add_space(10.0);
 
             let del_btn = egui::Button::new(
@@ -677,76 +681,6 @@ fn sub_tab_btn(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
     ui.add(btn).clicked()
 }
 
-fn render_inline_steam_dropdown(
-    ui: &mut egui::Ui,
-    name_field: &mut String,
-    steam: &mut SteamAutocompleteState,
-    t: T,
-) {
-    if steam.searching {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Steam...").small().color(TEXT_MUTED));
-        });
-        return;
-    }
-    if steam.results.is_empty() {
-        return;
-    }
-    Frame::new()
-        .fill(Color32::from_rgb(20, 20, 25))
-        .stroke(Stroke::new(1.0, BORDER_HOVER))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ui.label(RichText::new(t.steam_suggestions()).small().color(TEXT_MUTED));
-            let mut chosen: Option<(String, u32, Option<String>)> = None;
-            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                for item in &steam.results {
-                    let label = format!("{}  (AppID: {})", item.name, item.appid);
-                    if ui.selectable_label(false, label).clicked() {
-                        chosen = Some((item.name.clone(), item.appid, item.tiny_image.clone()));
-                    }
-                }
-            });
-            if let Some((name, appid, tiny)) = chosen {
-                *name_field = name.clone();
-                steam.last_query_sent = name;
-                steam.selected_appid = Some(appid);
-                steam.selected_tiny_image = tiny;
-                steam.results.clear();
-            }
-        });
-}
-
-fn paint_hero_banner(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    summary: &GameSummary,
-    covers_dir: &Path,
-    cover_cache: &mut CoverCache,
-) {
-    if let Some(tex_id) = cover_cache.banner_texture_id(ui.ctx(), summary, covers_dir) {
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        let mut mesh = egui::Mesh::with_texture(tex_id);
-        mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
-        ui.painter().add(egui::Shape::mesh(mesh));
-        return;
-    }
-
-    let (top_col, bot_col) = theme::placeholder_gradient(&summary.entry.id);
-    ui.painter().rect_filled(rect, CornerRadius::same(10), bot_col);
-    let mut mesh = egui::Mesh::default();
-    let idx = mesh.vertices.len() as u32;
-    mesh.colored_vertex(rect.left_top(), top_col);
-    mesh.colored_vertex(rect.right_top(), top_col);
-    mesh.colored_vertex(rect.right_bottom(), bot_col);
-    mesh.colored_vertex(rect.left_bottom(), bot_col);
-    mesh.add_triangle(idx, idx + 1, idx + 2);
-    mesh.add_triangle(idx, idx + 2, idx + 3);
-    ui.painter().add(egui::Shape::mesh(mesh));
-}
-
 fn paint_hero_gradient(painter: &egui::Painter, rect: Rect) {
     let mid_y = rect.top() + rect.height() * 0.25;
     let transparent = Color32::from_rgba_unmultiplied(12, 12, 14, 0);
@@ -773,31 +707,8 @@ fn draw_banner_pill(
     let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), fg);
     let pad = Vec2::new(9.0, 3.0);
     let size = galley.size() + pad * 2.0;
-    let rect = Rect::from_min_size(
-        Pos2::new(left_center.x, left_center.y - size.y * 0.5),
-        size,
-    );
+    let rect = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - size.y * 0.5), size);
     painter.rect_filled(rect, CornerRadius::same(5), bg);
     painter.galley(rect.min + pad, galley, fg);
     rect.right()
-}
-
-fn detail_badge_style(badge: SyncBadge, t: T) -> (&'static str, Color32, Color32) {
-    match badge {
-        SyncBadge::Synced => (
-            t.badge_synced(),
-            Color32::from_rgba_unmultiplied(6, 78, 59, 235),
-            SUCCESS,
-        ),
-        SyncBadge::LocalOnly => (
-            t.badge_local_only(),
-            Color32::from_rgba_unmultiplied(12, 74, 110, 235),
-            INFO,
-        ),
-        SyncBadge::Unlinked => (
-            t.badge_unlinked(),
-            Color32::from_rgba_unmultiplied(120, 53, 15, 235),
-            WARN,
-        ),
-    }
 }

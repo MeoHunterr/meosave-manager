@@ -1,3 +1,4 @@
+use std::fmt;
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode, header};
@@ -5,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SaveManagerError};
 
-const USER_AGENT: &str = "meosave-manager/0.1";
+const USER_AGENT: &str = concat!("meosave-manager/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_VAULT_REPO: &str = "meosave-manager-vault";
 const LEGACY_VAULT_REPO: &str = "save-manager-vault";
 
@@ -14,7 +15,7 @@ pub const DEFAULT_GITHUB_CLIENT_ID: &str = "Ov23liBY6k3uOUhprtUK";
 /// Optional build-time override (`MEOSAVE_GITHUB_CLIENT_ID`).
 pub const BUILTIN_GITHUB_CLIENT_ID: Option<&str> = option_env!("MEOSAVE_GITHUB_CLIENT_ID");
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceCodeChallenge {
     pub device_code: String,
     pub user_code: String,
@@ -23,13 +24,37 @@ pub struct DeviceCodeChallenge {
     pub interval: u64,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for DeviceCodeChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCodeChallenge")
+            .field("device_code", &"[REDACTED]")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct GitHubDeviceAuthResult {
     pub token: String,
     pub owner: String,
     pub repo: String,
     pub branch: String,
     pub repo_created: bool,
+}
+
+impl fmt::Debug for GitHubDeviceAuthResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitHubDeviceAuthResult")
+            .field("token", &"[REDACTED]")
+            .field("owner", &self.owner)
+            .field("repo", &self.repo)
+            .field("branch", &self.branch)
+            .field("repo_created", &self.repo_created)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -157,6 +182,7 @@ pub async fn poll_and_provision_vault(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(challenge.expires_in);
     let mut poll_interval = Duration::from_secs(challenge.interval.max(5));
 
+    let mut consecutive_transient_errors = 0u32;
     let access_token = loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(SaveManagerError::Cloud(
@@ -166,7 +192,7 @@ pub async fn poll_and_provision_vault(
 
         tokio::time::sleep(poll_interval).await;
 
-        let resp = client
+        let resp = match client
             .post("https://github.com/login/oauth/access_token")
             .header(header::ACCEPT, "application/json")
             .form(&[
@@ -176,7 +202,32 @@ pub async fn poll_and_provision_vault(
             ])
             .send()
             .await
-            .map_err(|e| SaveManagerError::Cloud(format!("GitHub token poll failed: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) if consecutive_transient_errors < 5 => {
+                consecutive_transient_errors += 1;
+                let _ = e;
+                continue;
+            }
+            Err(e) => {
+                return Err(SaveManagerError::Cloud(format!(
+                    "GitHub token poll failed: {e}"
+                )));
+            }
+        };
+
+        if resp.status().is_server_error() && consecutive_transient_errors < 5 {
+            consecutive_transient_errors += 1;
+            continue;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SaveManagerError::Cloud(format!(
+                "GitHub token poll returned {status}: {body}"
+            )));
+        }
+        consecutive_transient_errors = 0;
 
         let parsed: AccessTokenResponse = resp
             .json()
@@ -192,7 +243,8 @@ pub async fn poll_and_provision_vault(
         match parsed.error.as_deref() {
             Some("authorization_pending") => continue,
             Some("slow_down") => {
-                poll_interval = Duration::from_secs(parsed.interval.unwrap_or(poll_interval.as_secs() + 5));
+                poll_interval =
+                    Duration::from_secs(parsed.interval.unwrap_or(poll_interval.as_secs() + 5));
             }
             Some("expired_token") => {
                 return Err(SaveManagerError::Cloud(
@@ -266,7 +318,9 @@ async fn ensure_private_vault_repo(
     owner: &str,
     repo: &str,
 ) -> Result<(String, String, bool)> {
-    let check_url = format!("https://api.github.com/repos/{owner}/{repo}");
+    let enc_owner = percent_encode_segment(owner);
+    let enc_repo = percent_encode_segment(repo);
+    let check_url = format!("https://api.github.com/repos/{enc_owner}/{enc_repo}");
     let resp = client
         .get(&check_url)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -297,7 +351,10 @@ async fn ensure_private_vault_repo(
 
     // Reuse an existing legacy `save-manager-vault` repo if present so existing vaults stay accessible.
     if repo == DEFAULT_VAULT_REPO {
-        let legacy_url = format!("https://api.github.com/repos/{owner}/{LEGACY_VAULT_REPO}");
+        let legacy_url = format!(
+            "https://api.github.com/repos/{enc_owner}/{}",
+            percent_encode_segment(LEGACY_VAULT_REPO)
+        );
         if let Ok(legacy_resp) = client
             .get(&legacy_url)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -351,4 +408,18 @@ async fn ensure_private_vault_repo(
         meta.default_branch.unwrap_or_else(|| "main".to_string()),
         true,
     ))
+}
+
+fn percent_encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for byte in seg.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
 }

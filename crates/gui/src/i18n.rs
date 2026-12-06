@@ -117,7 +117,10 @@ impl T {
         self.pick("Chưa backup", "Never")
     }
     pub fn unlinked_path_hint(self) -> &'static str {
-        self.pick("<Chưa liên kết — bấm Gán đường dẫn>", "<Unlinked — click Link Path>")
+        self.pick(
+            "<Chưa liên kết — bấm Gán đường dẫn>",
+            "<Unlinked — click Link Path>",
+        )
     }
 
     pub fn modal_add_game_title(self) -> &'static str {
@@ -127,7 +130,10 @@ impl T {
         self.pick("Tên Game", "Game Name")
     }
     pub fn hint_steam_search(self) -> &'static str {
-        self.pick("Gõ tên game để gợi ý từ Steam...", "Type game name for Steam autocomplete...")
+        self.pick(
+            "Gõ tên game để gợi ý từ Steam...",
+            "Type game name for Steam autocomplete...",
+        )
     }
     pub fn steam_suggestions(self) -> &'static str {
         self.pick("Gợi ý từ Steam:", "Steam suggestions:")
@@ -179,10 +185,16 @@ impl T {
         )
     }
     pub fn detail_loading_versions(self) -> &'static str {
-        self.pick("Đang tải danh sách phiên bản...", "Loading backup versions...")
+        self.pick(
+            "Đang tải danh sách phiên bản...",
+            "Loading backup versions...",
+        )
     }
     pub fn detail_passphrase_override(self) -> &'static str {
-        self.pick("Mật khẩu giải mã (tùy chọn):", "Decryption passphrase (optional):")
+        self.pick(
+            "Mật khẩu giải mã (tùy chọn):",
+            "Decryption passphrase (optional):",
+        )
     }
     pub fn confirm_restore_title(self) -> &'static str {
         self.pick("Xác nhận Safe Restore", "Confirm Safe Restore")
@@ -207,7 +219,10 @@ impl T {
         self.pick("Xóa Game khỏi thư viện", "Delete Tracked Game")
     }
     pub fn modal_delete_confirm_check(self) -> &'static str {
-        self.pick("Xóa luôn các file backup local trên ổ đĩa", "Also delete local backup archives on disk")
+        self.pick(
+            "Xóa luôn các file backup local trên ổ đĩa",
+            "Also delete local backup archives on disk",
+        )
     }
     pub fn btn_confirm_delete(self) -> &'static str {
         self.pick("Xác nhận Xóa", "Confirm Delete")
@@ -232,7 +247,10 @@ impl T {
         self.pick("Mã hóa phía máy khách", "Client-Side Encryption")
     }
     pub fn vault_encryption_check(self) -> &'static str {
-        self.pick("Mã hóa trước khi upload bằng AES-256-GCM + Argon2id", "Encrypt uploads with AES-256-GCM + Argon2id")
+        self.pick(
+            "Mã hóa trước khi upload bằng AES-256-GCM + Argon2id",
+            "Encrypt uploads with AES-256-GCM + Argon2id",
+        )
     }
     pub fn vault_passphrase(self) -> &'static str {
         self.pick("Mật khẩu mã hóa", "Encryption Passphrase")
@@ -250,7 +268,10 @@ impl T {
         self.pick("Đẩy backup lên Cloud", "Push Local Backups")
     }
     pub fn vault_migration_title(self) -> &'static str {
-        self.pick("Đổi máy mới — Quét & Kéo Vault từ Cloud", "New Machine Restore — Discover & Pull Vault")
+        self.pick(
+            "Đổi máy mới — Quét & Kéo Vault từ Cloud",
+            "New Machine Restore — Discover & Pull Vault",
+        )
     }
     pub fn vault_migration_desc(self) -> &'static str {
         self.pick(
@@ -262,7 +283,10 @@ impl T {
         self.pick("Quét Vault trên Cloud", "Discover Vaults")
     }
     pub fn gh_simple_title(self) -> &'static str {
-        self.pick("Đồng bộ đám mây (GitHub Miễn phí)", "Cloud Sync (Free GitHub)")
+        self.pick(
+            "Đồng bộ đám mây (GitHub Miễn phí)",
+            "Cloud Sync (Free GitHub)",
+        )
     }
     pub fn gh_simple_desc(self) -> &'static str {
         self.pick(
@@ -298,7 +322,10 @@ impl T {
         )
     }
     pub fn settings_dev_mode_label(self) -> &'static str {
-        self.pick("Chế độ Nâng cao (Developer Mode)", "Developer Mode (Advanced)")
+        self.pick(
+            "Chế độ Nâng cao (Developer Mode)",
+            "Developer Mode (Advanced)",
+        )
     }
     pub fn settings_dev_mode_desc(self) -> &'static str {
         self.pick(
@@ -332,19 +359,28 @@ impl T {
         self.pick("Xuất Setup Token", "Export Setup Token")
     }
     pub fn token_import_title(self) -> &'static str {
-        self.pick("Nhập Setup Token (Máy mới)", "Import Setup Token (New Machine)")
+        self.pick(
+            "Nhập Setup Token (Máy mới)",
+            "Import Setup Token (New Machine)",
+        )
     }
     pub fn token_opt_vault(self) -> &'static str {
         self.pick("Cloud Vault & Credentials", "Cloud Vault & Credentials")
     }
     pub fn token_opt_vault_pass(self) -> &'static str {
-        self.pick("Mật khẩu giải mã Vault (Vault Passphrase)", "Vault Encryption Passphrase")
+        self.pick(
+            "Mật khẩu giải mã Vault (Vault Passphrase)",
+            "Vault Encryption Passphrase",
+        )
     }
     pub fn token_opt_settings(self) -> &'static str {
         self.pick("Cài đặt ứng dụng (App Settings)", "App Settings")
     }
     pub fn token_opt_games(self) -> &'static str {
-        self.pick("Danh sách Game (metadata, trạng thái unlinked)", "Game List Metadata (unlinked)")
+        self.pick(
+            "Danh sách Game (metadata, trạng thái unlinked)",
+            "Game List Metadata (unlinked)",
+        )
     }
     pub fn token_encrypt_check(self) -> &'static str {
         self.pick(
@@ -374,14 +410,20 @@ impl T {
         self.pick("Áp dụng cấu hình", "Apply Configuration")
     }
     pub fn token_mode_merge(self) -> &'static str {
-        self.pick("Gộp (Merge — giữ game hiện có)", "Merge (keep existing linked games)")
+        self.pick(
+            "Gộp (Merge — giữ game hiện có)",
+            "Merge (keep existing linked games)",
+        )
     }
     pub fn token_mode_overwrite(self) -> &'static str {
         self.pick("Ghi đè (Overwrite)", "Overwrite")
     }
 
     pub fn schedule_title(self) -> &'static str {
-        self.pick("Lịch Backup tự động (0MB RAM — systemd --user)", "Automatic Scheduled Backups (0MB RAM — systemd --user)")
+        self.pick(
+            "Lịch Backup tự động (0MB RAM — systemd --user)",
+            "Automatic Scheduled Backups (0MB RAM — systemd --user)",
+        )
     }
     pub fn schedule_desc(self) -> &'static str {
         self.pick(
@@ -418,19 +460,34 @@ impl T {
         self.pick("Ignore patterns mặc định", "Default Ignore Patterns")
     }
     pub fn settings_auto_sync(self) -> &'static str {
-        self.pick("Tự động đẩy lên Cloud khi bấm Backup thủ công", "Auto-sync to Cloud on manual backup")
+        self.pick(
+            "Tự động đẩy lên Cloud khi bấm Backup thủ công",
+            "Auto-sync to Cloud on manual backup",
+        )
     }
     pub fn settings_auto_covers(self) -> &'static str {
-        self.pick("Tự động tải ảnh bìa từ Steam khi chọn gợi ý", "Auto-fetch Steam Header Capsule covers")
+        self.pick(
+            "Tự động tải ảnh bìa từ Steam khi chọn gợi ý",
+            "Auto-fetch Steam Header Capsule covers",
+        )
     }
     pub fn metrics_title(self) -> &'static str {
-        self.pick("Giám sát Hệ thống & Dung lượng (Metrics)", "System & Storage Metrics")
+        self.pick(
+            "Giám sát Hệ thống & Dung lượng (Metrics)",
+            "System & Storage Metrics",
+        )
     }
     pub fn metrics_ram_label(self) -> &'static str {
-        self.pick("RAM thực tế (Private / PSS)", "Actual App RAM (Private / PSS)")
+        self.pick(
+            "RAM thực tế (Private / PSS)",
+            "Actual App RAM (Private / PSS)",
+        )
     }
     pub fn metrics_rss_note(self) -> &'static str {
-        self.pick("VmRSS (gồm thư viện GPU dùng chung)", "VmRSS (incl. shared GPU libs)")
+        self.pick(
+            "VmRSS (gồm thư viện GPU dùng chung)",
+            "VmRSS (incl. shared GPU libs)",
+        )
     }
     pub fn metrics_backups_label(self) -> &'static str {
         self.pick("Tổng dung lượng Backup", "Total Backups Storage")
@@ -452,12 +509,39 @@ impl T {
     }
 
     pub fn status_ready(self) -> &'static str {
-        self.pick("Sẵn sàng — Lịch nền 0MB RAM (systemd --user)", "Ready — 0MB RAM background timer (systemd --user)")
+        self.pick(
+            "Sẵn sàng — Lịch nền 0MB RAM (systemd --user)",
+            "Ready — 0MB RAM background timer (systemd --user)",
+        )
     }
     pub fn log_popup_title(self) -> &'static str {
         self.pick("Nhật ký hoạt động (Activity Log)", "Activity Log")
     }
     pub fn btn_clear_logs(self) -> &'static str {
         self.pick("Xóa nhật ký", "Clear Logs")
+    }
+    pub fn confirm_disconnect_title(self) -> &'static str {
+        self.pick("Ngắt kết nối Cloud Vault?", "Disconnect Cloud Vault?")
+    }
+    pub fn confirm_disconnect_desc(self) -> &'static str {
+        self.pick(
+            "Thông tin đăng nhập Cloud Vault sẽ bị xóa khỏi config.json trên máy này (dữ liệu trên Cloud vẫn được giữ nguyên).",
+            "Cloud Vault credentials will be removed from local config.json (your remote cloud backups remain untouched).",
+        )
+    }
+    pub fn confirm_clear_snapshots_title(self) -> &'static str {
+        self.pick(
+            "Xóa toàn bộ Safety Snapshots?",
+            "Delete all Safety Snapshots?",
+        )
+    }
+    pub fn confirm_clear_snapshots_desc(self) -> &'static str {
+        self.pick(
+            "Các bản chụp an toàn trước khi Restore sẽ bị xóa vĩnh viễn khỏi ổ đĩa. Hành động này không thể hoàn tác.",
+            "All pre-restore safety snapshots will be permanently deleted from disk. This cannot be undone.",
+        )
+    }
+    pub fn btn_confirm(self) -> &'static str {
+        self.pick("Xác nhận", "Confirm")
     }
 }

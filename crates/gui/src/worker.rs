@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -186,9 +185,9 @@ impl BackgroundWorker {
         std::thread::Builder::new()
             .name("meosave-manager-worker".to_string())
             .spawn(move || {
-                // Single-threaded Tokio runtime with minimal blocking pool to keep RAM footprint tiny.
+                // Single-threaded Tokio runtime with small blocking pool to keep GUI RAM footprint low.
                 let rt = tokio::runtime::Builder::new_current_thread()
-                    .max_blocking_threads(2)
+                    .max_blocking_threads(4)
                     .enable_all()
                     .build()
                     .expect("failed creating tokio runtime for GUI worker");
@@ -251,12 +250,57 @@ fn emit_toast(
     );
 }
 
-async fn load_snapshot(fetch_cloud_manifest: bool) -> meosave_manager_core::Result<DashboardSnapshot> {
-    let mgr = SaveManager::from_env()?;
-    let games = mgr.list_games()?;
-    let cfg = mgr.load_config()?;
-    let sched = scheduler::schedule_status(mgr.paths()).ok();
-    let storage_metrics = metrics::compute_storage_metrics(mgr.paths()).unwrap_or_default();
+/// Spawn `xdg-open` asynchronously and reap the child process so zero zombie processes accumulate.
+fn spawn_xdg_open(target: String, tx: &Sender<WorkerEvent>, ctx: &egui::Context) {
+    let tx_bg = tx.clone();
+    let ctx_bg = ctx.clone();
+    tokio::spawn(async move {
+        match tokio::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+        {
+            Ok(mut child) => {
+                let _ = child.wait().await;
+            }
+            Err(e) => emit_toast(
+                &tx_bg,
+                &ctx_bg,
+                ToastLevel::Error,
+                format!("Could not open '{target}': {e}"),
+            ),
+        }
+    });
+}
+
+fn open_external_url(url: &str, tx: &Sender<WorkerEvent>, ctx: &egui::Context) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        emit_toast(
+            tx,
+            ctx,
+            ToastLevel::Error,
+            format!("Blocked non-HTTPS external URL: {trimmed}"),
+        );
+        return;
+    }
+    spawn_xdg_open(trimmed.to_string(), tx, ctx);
+}
+
+async fn load_snapshot(
+    fetch_cloud_manifest: bool,
+) -> meosave_manager_core::Result<DashboardSnapshot> {
+    let (games, cfg, sched, storage_metrics) = tokio::task::spawn_blocking(|| {
+        let mgr = SaveManager::from_env()?;
+        let games = mgr.list_games()?;
+        let cfg = mgr.load_config()?;
+        let sched = scheduler::schedule_status(mgr.paths()).ok();
+        let storage_metrics = metrics::compute_storage_metrics(mgr.paths()).unwrap_or_default();
+        Ok::<_, meosave_manager_core::SaveManagerError>((games, cfg, sched, storage_metrics))
+    })
+    .await
+    .map_err(|e| {
+        meosave_manager_core::SaveManagerError::Config(format!("Worker join error: {e}"))
+    })??;
 
     let (remote_manifest, github_quota) = if fetch_cloud_manifest {
         if let Some(ref v) = cfg.vault {
@@ -323,49 +367,157 @@ async fn handle_request(
             pick_dir,
             image_only,
         } => {
-            let picked = if pick_dir {
-                rfd::AsyncFileDialog::new()
-                    .set_title("Select Game Save Folder")
-                    .pick_folder()
-                    .await
-                    .map(|h| h.path().to_path_buf())
-            } else if image_only {
-                rfd::AsyncFileDialog::new()
-                    .set_title("Select Cover Image")
-                    .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
-                    .pick_file()
-                    .await
-                    .map(|h| h.path().to_path_buf())
-            } else {
-                rfd::AsyncFileDialog::new()
-                    .set_title("Select Game Save File")
-                    .pick_file()
-                    .await
-                    .map(|h| h.path().to_path_buf())
-            };
-            emit(
-                tx,
-                ctx,
-                WorkerEvent::PathPicked {
-                    purpose,
-                    path: picked,
-                },
-            );
+            // Spawn the file dialog asynchronously so leaving it open never blocks the worker loop.
+            let tx_bg = tx.clone();
+            let ctx_bg = ctx.clone();
+            tokio::spawn(async move {
+                let picked = if pick_dir {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Select Game Save Folder")
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                } else if image_only {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Select Cover Image")
+                        .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                } else {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Select Game Save File")
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                };
+                emit(
+                    &tx_bg,
+                    &ctx_bg,
+                    WorkerEvent::PathPicked {
+                        purpose,
+                        path: picked,
+                    },
+                );
+            });
         }
 
         WorkerRequest::SearchSteam { for_edit, query } => {
-            let items = steam::search_steam_games(&query).await.unwrap_or_default();
-            emit(
-                tx,
-                ctx,
-                WorkerEvent::SteamSearchResults {
-                    for_edit,
-                    query,
-                    items,
-                },
-            );
+            let tx_bg = tx.clone();
+            let ctx_bg = ctx.clone();
+            tokio::spawn(async move {
+                let items = steam::search_steam_games(&query).await.unwrap_or_default();
+                emit(
+                    &tx_bg,
+                    &ctx_bg,
+                    WorkerEvent::SteamSearchResults {
+                        for_edit,
+                        query,
+                        items,
+                    },
+                );
+            });
         }
 
+        req @ (WorkerRequest::AddGame { .. }
+        | WorkerRequest::UpdateGame { .. }
+        | WorkerRequest::RemoveGame { .. }
+        | WorkerRequest::LinkGame { .. }) => handle_game_request(req, tx, ctx).await,
+
+        req @ (WorkerRequest::BackupGame { .. }
+        | WorkerRequest::BackupAndSyncAll
+        | WorkerRequest::LoadRestoreVersions { .. }
+        | WorkerRequest::RestoreGame { .. }) => handle_backup_restore_request(req, tx, ctx).await,
+
+        req @ (WorkerRequest::SaveVaultConfig { .. }
+        | WorkerRequest::TestVaultConnection { .. }
+        | WorkerRequest::DiscoverVaults { .. }
+        | WorkerRequest::PullVault { .. }
+        | WorkerRequest::PushVault
+        | WorkerRequest::PushGame { .. }
+        | WorkerRequest::QuickPullFromCloud
+        | WorkerRequest::DisconnectVault) => handle_vault_request(req, tx, ctx).await,
+
+        req @ (WorkerRequest::SetSchedule { .. }
+        | WorkerRequest::DisableSchedule
+        | WorkerRequest::RefreshSchedule
+        | WorkerRequest::SaveSettings { .. }
+        | WorkerRequest::RefreshMetrics
+        | WorkerRequest::OpenDataFolder
+        | WorkerRequest::OpenFolder { .. }
+        | WorkerRequest::ClearCoverCache
+        | WorkerRequest::ClearSafetySnapshots
+        | WorkerRequest::OpenUrl { .. }) => handle_system_request(req, tx, ctx).await,
+
+        req @ (WorkerRequest::ExportSetupToken { .. }
+        | WorkerRequest::DecodeSetupToken { .. }
+        | WorkerRequest::ApplySetupToken { .. }
+        | WorkerRequest::StartGitHubDeviceFlow { .. }
+        | WorkerRequest::CancelGitHubDeviceFlow) => {
+            handle_token_and_github_request(req, tx, ctx, device_flow_abort).await
+        }
+    }
+}
+
+struct CoverTask<'a> {
+    game_id: &'a str,
+    steam_appid: Option<u32>,
+    tiny_image_fallback: Option<&'a str>,
+    custom_cover_path: Option<PathBuf>,
+    allow_steam_fetch: bool,
+}
+
+async fn install_or_fetch_cover(
+    mgr: &SaveManager,
+    task: CoverTask<'_>,
+    tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    let mut saved_cover: Option<PathBuf> = None;
+    if let Some(custom) = task.custom_cover_path {
+        let paths = mgr.paths().clone();
+        let gid = task.game_id.to_string();
+        if let Ok(Ok(dest)) =
+            tokio::task::spawn_blocking(move || steam::install_custom_cover(&paths, &gid, &custom))
+                .await
+        {
+            saved_cover = Some(dest);
+        }
+    } else if task.allow_steam_fetch
+        && let Some(appid) = task.steam_appid
+    {
+        emit(
+            tx,
+            ctx,
+            WorkerEvent::Busy(Some("Fetching Steam cover...".into())),
+        );
+        if let Ok(dest) =
+            steam::download_steam_cover(mgr.paths(), task.game_id, appid, task.tiny_image_fallback)
+                .await
+        {
+            saved_cover = Some(dest);
+        }
+    }
+
+    if let Some(cpath) = saved_cover {
+        let mgr_clone = mgr.clone();
+        let gid = task.game_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            mgr_clone.update_game_metadata(&gid, None, None, None, None, Some(Some(cpath)))
+        })
+        .await;
+        emit(
+            tx,
+            ctx,
+            WorkerEvent::CoverUpdated {
+                game_id: task.game_id.to_string(),
+            },
+        );
+    }
+}
+
+async fn handle_game_request(req: WorkerRequest, tx: &Sender<WorkerEvent>, ctx: &egui::Context) {
+    match req {
         WorkerRequest::AddGame {
             name,
             path,
@@ -376,7 +528,11 @@ async fn handle_request(
             custom_cover_path,
             auto_fetch_cover,
         } => {
-            emit(tx, ctx, WorkerEvent::Busy(Some(format!("Adding '{name}'..."))));
+            emit(
+                tx,
+                ctx,
+                WorkerEvent::Busy(Some(format!("Adding '{name}'..."))),
+            );
             let add_res = tokio::task::spawn_blocking(move || {
                 let mgr = SaveManager::from_env()?;
                 let entry = mgr.add_game(&name, &path, ignore_patterns, Some(max_backups))?;
@@ -396,50 +552,19 @@ async fn handle_request(
 
             match add_res {
                 Ok(Ok((mgr, entry))) => {
-                    let mut saved_cover: Option<PathBuf> = None;
-                    if let Some(custom) = custom_cover_path {
-                        if let Ok(dest) = steam::install_custom_cover(mgr.paths(), &entry.id, &custom)
-                        {
-                            saved_cover = Some(dest);
-                        }
-                    } else if auto_fetch_cover
-                        && let Some(appid) = steam_appid
-                    {
-                        emit(
-                            tx,
-                            ctx,
-                            WorkerEvent::Busy(Some("Fetching Steam cover...".into())),
-                        );
-                        if let Ok(dest) = steam::download_steam_cover(
-                            mgr.paths(),
-                            &entry.id,
-                            appid,
-                            tiny_image_fallback.as_deref(),
-                        )
-                        .await
-                        {
-                            saved_cover = Some(dest);
-                        }
-                    }
-
-                    if let Some(ref cpath) = saved_cover {
-                        let _ = mgr.update_game_metadata(
-                            &entry.id,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(Some(cpath.clone())),
-                        );
-                        emit(
-                            tx,
-                            ctx,
-                            WorkerEvent::CoverUpdated {
-                                game_id: entry.id.clone(),
-                            },
-                        );
-                    }
-
+                    install_or_fetch_cover(
+                        &mgr,
+                        CoverTask {
+                            game_id: &entry.id,
+                            steam_appid,
+                            tiny_image_fallback: tiny_image_fallback.as_deref(),
+                            custom_cover_path,
+                            allow_steam_fetch: auto_fetch_cover,
+                        },
+                        tx,
+                        ctx,
+                    )
+                    .await;
                     emit_toast(
                         tx,
                         ctx,
@@ -493,9 +618,6 @@ async fn handle_request(
                     backup_on_exit,
                     process_name,
                 )?;
-
-                // If a per-game schedule interval (> 0h) was set, ensure the systemd user timer
-                // runs at least as frequently (best-effort, non-fatal if systemd is unavailable).
                 if let Some(h) = schedule_interval_hours
                     && h > 0
                     && let Ok(st) = scheduler::schedule_status(mgr.paths())
@@ -512,43 +634,19 @@ async fn handle_request(
 
             match update_res {
                 Ok(Ok((mgr, entry))) => {
-                    let mut saved_cover: Option<PathBuf> = None;
-                    if let Some(custom) = custom_cover_path {
-                        if let Ok(dest) = steam::install_custom_cover(mgr.paths(), &entry.id, &custom)
-                        {
-                            saved_cover = Some(dest);
-                        }
-                    } else if fetch_steam_cover
-                        && let Some(appid) = steam_appid
-                        && let Ok(dest) = steam::download_steam_cover(
-                            mgr.paths(),
-                            &entry.id,
-                            appid,
-                            tiny_image_fallback.as_deref(),
-                        )
-                        .await
-                    {
-                        saved_cover = Some(dest);
-                    }
-
-                    if let Some(ref cpath) = saved_cover {
-                        let _ = mgr.update_game_metadata(
-                            &entry.id,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(Some(cpath.clone())),
-                        );
-                        emit(
-                            tx,
-                            ctx,
-                            WorkerEvent::CoverUpdated {
-                                game_id: entry.id.clone(),
-                            },
-                        );
-                    }
-
+                    install_or_fetch_cover(
+                        &mgr,
+                        CoverTask {
+                            game_id: &entry.id,
+                            steam_appid,
+                            tiny_image_fallback: tiny_image_fallback.as_deref(),
+                            custom_cover_path,
+                            allow_steam_fetch: fetch_steam_cover,
+                        },
+                        tx,
+                        ctx,
+                    )
+                    .await;
                     emit_toast(
                         tx,
                         ctx,
@@ -627,7 +725,16 @@ async fn handle_request(
             }
             emit(tx, ctx, WorkerEvent::Busy(None));
         }
+        _ => {}
+    }
+}
 
+async fn handle_backup_restore_request(
+    req: WorkerRequest,
+    tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    match req {
         WorkerRequest::BackupGame {
             game_id,
             sync_after,
@@ -667,25 +774,28 @@ async fn handle_request(
                                 ),
                             );
                         }
-                        BackupOutcome::SkippedUnchanged { .. } => {
-                            emit_toast(
-                                tx,
-                                ctx,
-                                ToastLevel::Info,
-                                format!("'{game_id}' unchanged (BLAKE3 dedup skipped)"),
-                            );
-                        }
-                        BackupOutcome::SkippedUnlinked { .. } => {
-                            emit_toast(
-                                tx,
-                                ctx,
-                                ToastLevel::Info,
-                                format!("'{game_id}' is unlinked"),
-                            );
-                        }
+                        BackupOutcome::SkippedUnchanged { .. } => emit_toast(
+                            tx,
+                            ctx,
+                            ToastLevel::Info,
+                            format!("'{game_id}' unchanged (BLAKE3 dedup skipped)"),
+                        ),
+                        BackupOutcome::SkippedUnlinked { .. } => emit_toast(
+                            tx,
+                            ctx,
+                            ToastLevel::Info,
+                            format!("'{game_id}' is unlinked"),
+                        ),
+                        BackupOutcome::Failed { error, .. } => emit_toast(
+                            tx,
+                            ctx,
+                            ToastLevel::Error,
+                            format!("Backup failed for '{game_id}': {error}"),
+                        ),
                     }
 
                     if sync_after
+                        && !matches!(outcome, BackupOutcome::Failed { .. })
                         && let Ok(mgr) = SaveManager::from_env()
                         && mgr.load_config().ok().and_then(|c| c.vault).is_some()
                     {
@@ -733,12 +843,14 @@ async fn handle_request(
             );
             let backup_res = tokio::task::spawn_blocking(|| {
                 let mgr = SaveManager::from_env()?;
-                mgr.backup_all()
+                let outcomes = mgr.backup_all()?;
+                let has_vault = mgr.load_config().ok().and_then(|c| c.vault).is_some();
+                Ok::<_, meosave_manager_core::SaveManagerError>((outcomes, has_vault))
             })
             .await;
 
             match backup_res {
-                Ok(Ok(outcomes)) => {
+                Ok(Ok((outcomes, has_vault))) => {
                     let created = outcomes
                         .iter()
                         .filter(|o| matches!(o, BackupOutcome::Created { .. }))
@@ -751,21 +863,24 @@ async fn handle_request(
                         .iter()
                         .filter(|o| matches!(o, BackupOutcome::SkippedUnlinked { .. }))
                         .count();
+                    let failed = outcomes
+                        .iter()
+                        .filter(|o| matches!(o, BackupOutcome::Failed { .. }))
+                        .count();
 
+                    let level = if failed > 0 {
+                        ToastLevel::Error
+                    } else {
+                        ToastLevel::Success
+                    };
                     emit_toast(
                         tx,
                         ctx,
-                        ToastLevel::Success,
+                        level,
                         format!(
-                            "Backup complete: {created} created, {skipped} unchanged, {unlinked} unlinked"
+                            "Backup complete: {created} created, {skipped} unchanged, {unlinked} unlinked, {failed} failed"
                         ),
                     );
-
-                    let has_vault = SaveManager::from_env()
-                        .ok()
-                        .and_then(|m| m.load_config().ok())
-                        .and_then(|c| c.vault)
-                        .is_some();
 
                     if has_vault {
                         emit(
@@ -812,30 +927,40 @@ async fn handle_request(
         }
 
         WorkerRequest::LoadRestoreVersions { game_id } => {
-            let mut merged: BTreeMap<String, RestoreVersionItem> = BTreeMap::new();
+            let gid_for_local = game_id.clone();
+            let local_and_vault = tokio::task::spawn_blocking(move || {
+                let mgr = SaveManager::from_env().ok()?;
+                let local_backups = mgr
+                    .list_games()
+                    .ok()
+                    .and_then(|s| s.into_iter().find(|g| g.entry.id == gid_for_local))
+                    .map(|g| g.local_backups)
+                    .unwrap_or_default();
+                let vault = mgr.load_config().ok().and_then(|c| c.vault);
+                Some((local_backups, vault))
+            })
+            .await
+            .ok()
+            .flatten();
 
-            if let Ok(mgr) = SaveManager::from_env() {
-                if let Ok(summaries) = mgr.list_games()
-                    && let Some(g) = summaries.into_iter().find(|s| s.entry.id == game_id)
-                {
-                    for b in g.local_backups {
-                        merged.insert(
-                            b.timestamp.clone(),
-                            RestoreVersionItem {
-                                display_time: format_display_timestamp(&b.timestamp),
-                                timestamp: b.timestamp,
-                                size_bytes: b.size_bytes,
-                                hash: b.hash,
-                                in_local: true,
-                                in_cloud: false,
-                                encrypted: b.encrypted,
-                            },
-                        );
-                    }
+            let mut merged: BTreeMap<String, RestoreVersionItem> = BTreeMap::new();
+            if let Some((local_backups, vault_opt)) = local_and_vault {
+                for b in local_backups {
+                    merged.insert(
+                        b.timestamp.clone(),
+                        RestoreVersionItem {
+                            display_time: format_display_timestamp(&b.timestamp),
+                            timestamp: b.timestamp,
+                            size_bytes: b.size_bytes,
+                            hash: b.hash,
+                            in_local: true,
+                            in_cloud: false,
+                            encrypted: b.encrypted,
+                        },
+                    );
                 }
 
-                if let Ok(cfg) = mgr.load_config()
-                    && let Some(v) = cfg.vault
+                if let Some(v) = vault_opt
                     && let Ok(storage) = build_storage(&v.backend)
                     && let Ok(Some(manifest)) =
                         vault::fetch_manifest(storage.as_ref(), &v.vault_name).await
@@ -866,7 +991,6 @@ async fn handle_request(
 
             let mut versions: Vec<RestoreVersionItem> = merged.into_values().collect();
             versions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-
             emit(
                 tx,
                 ctx,
@@ -910,21 +1034,44 @@ async fn handle_request(
                                 emit(tx, ctx, WorkerEvent::SnapshotLoaded(Box::new(snap)));
                             }
                         }
-                        Err(e) => emit_toast(
-                            tx,
-                            ctx,
-                            ToastLevel::Error,
-                            format!("Restore failed: {e}"),
-                        ),
+                        Err(e) => {
+                            emit_toast(tx, ctx, ToastLevel::Error, format!("Restore failed: {e}"))
+                        }
                     }
                 }
                 Err(e) => emit_toast(tx, ctx, ToastLevel::Error, format!("Init error: {e}")),
             }
             emit(tx, ctx, WorkerEvent::Busy(None));
         }
+        _ => {}
+    }
+}
 
+async fn fetch_missing_steam_covers(mgr: &SaveManager) {
+    let Ok(app_cfg) = mgr.load_config() else {
+        return;
+    };
+    if !app_cfg.settings.auto_fetch_steam_covers {
+        return;
+    }
+    for g in &app_cfg.games {
+        if let Some(appid) = g.steam_appid
+            && !mgr.paths().game_cover_file(&g.id).exists()
+            && let Ok(dest) = steam::download_steam_cover(mgr.paths(), &g.id, appid, None).await
+        {
+            let _ = mgr.update_game_metadata(&g.id, None, None, None, None, Some(Some(dest)));
+        }
+    }
+}
+
+async fn handle_vault_request(req: WorkerRequest, tx: &Sender<WorkerEvent>, ctx: &egui::Context) {
+    match req {
         WorkerRequest::SaveVaultConfig { config } => {
-            emit(tx, ctx, WorkerEvent::Busy(Some("Saving cloud config...".into())));
+            emit(
+                tx,
+                ctx,
+                WorkerEvent::Busy(Some("Saving cloud config...".into())),
+            );
             let res = tokio::task::spawn_blocking(move || {
                 let mgr = SaveManager::from_env()?;
                 mgr.set_vault_config(config)
@@ -1036,36 +1183,16 @@ async fn handle_request(
             match SaveManager::from_env() {
                 Ok(mgr) => {
                     if let Err(e) = mgr.set_vault_config(config) {
-                        emit_toast(tx, ctx, ToastLevel::Error, format!("Save config failed: {e}"));
+                        emit_toast(
+                            tx,
+                            ctx,
+                            ToastLevel::Error,
+                            format!("Save config failed: {e}"),
+                        );
                     } else {
                         match mgr.pull_configured_vault(Some(&vault_name)).await {
                             Ok(report) => {
-                                // Best-effort auto-download Steam covers for newly pulled games with steam_appid.
-                                if let Ok(app_cfg) = mgr.load_config()
-                                    && app_cfg.settings.auto_fetch_steam_covers
-                                {
-                                    for g in &app_cfg.games {
-                                        if let Some(appid) = g.steam_appid
-                                            && !mgr.paths().game_cover_file(&g.id).exists()
-                                            && let Ok(dest) = steam::download_steam_cover(
-                                                mgr.paths(),
-                                                &g.id,
-                                                appid,
-                                                None,
-                                            )
-                                            .await
-                                        {
-                                            let _ = mgr.update_game_metadata(
-                                                &g.id,
-                                                None,
-                                                None,
-                                                None,
-                                                None,
-                                                Some(Some(dest)),
-                                            );
-                                        }
-                                    }
-                                }
+                                fetch_missing_steam_covers(&mgr).await;
                                 emit_toast(
                                     tx,
                                     ctx,
@@ -1151,15 +1278,100 @@ async fn handle_request(
                             emit(tx, ctx, WorkerEvent::SnapshotLoaded(Box::new(snap)));
                         }
                     }
-                    Err(e) => {
-                        emit_toast(tx, ctx, ToastLevel::Error, format!("Cloud sync failed: {e}"))
-                    }
+                    Err(e) => emit_toast(
+                        tx,
+                        ctx,
+                        ToastLevel::Error,
+                        format!("Cloud sync failed: {e}"),
+                    ),
                 },
                 Err(e) => emit_toast(tx, ctx, ToastLevel::Error, format!("Init error: {e}")),
             }
             emit(tx, ctx, WorkerEvent::Busy(None));
         }
 
+        WorkerRequest::QuickPullFromCloud => {
+            emit(
+                tx,
+                ctx,
+                WorkerEvent::Busy(Some("Loading games from cloud...".into())),
+            );
+            match SaveManager::from_env() {
+                Ok(mgr) => match mgr.list_configured_vaults().await {
+                    Ok(vaults) => {
+                        let chosen = mgr
+                            .load_config()
+                            .ok()
+                            .and_then(|c| c.vault)
+                            .map(|v| v.vault_name)
+                            .filter(|vn| vaults.iter().any(|x| x == vn))
+                            .or_else(|| vaults.into_iter().next());
+
+                        if let Some(target_vault) = chosen {
+                            match mgr.pull_configured_vault(Some(&target_vault)).await {
+                                Ok(report) => {
+                                    fetch_missing_steam_covers(&mgr).await;
+                                    emit_toast(
+                                        tx,
+                                        ctx,
+                                        ToastLevel::Success,
+                                        format!(
+                                            "Loaded {} game(s) from cloud vault '{}'",
+                                            report.total_games_in_vault, report.vault_name
+                                        ),
+                                    );
+                                    if let Ok(snap) = load_snapshot(true).await {
+                                        emit(tx, ctx, WorkerEvent::SnapshotLoaded(Box::new(snap)));
+                                    }
+                                }
+                                Err(e) => emit_toast(
+                                    tx,
+                                    ctx,
+                                    ToastLevel::Error,
+                                    format!("Cloud pull failed: {e}"),
+                                ),
+                            }
+                        } else {
+                            emit_toast(
+                                tx,
+                                ctx,
+                                ToastLevel::Info,
+                                "No saved games found on cloud yet",
+                            );
+                        }
+                    }
+                    Err(e) => emit_toast(
+                        tx,
+                        ctx,
+                        ToastLevel::Error,
+                        format!("Could not read cloud: {e}"),
+                    ),
+                },
+                Err(e) => emit_toast(tx, ctx, ToastLevel::Error, format!("Init error: {e}")),
+            }
+            emit(tx, ctx, WorkerEvent::Busy(None));
+        }
+
+        WorkerRequest::DisconnectVault => {
+            let res = tokio::task::spawn_blocking(|| {
+                let mgr = SaveManager::from_env()?;
+                mgr.clear_vault_config()
+            })
+            .await;
+            if let Ok(Ok(())) = res {
+                emit(tx, ctx, WorkerEvent::GitHubQuotaLoaded(None));
+                emit_toast(tx, ctx, ToastLevel::Info, "Disconnected cloud account");
+                if let Ok(snap) = load_snapshot(false).await {
+                    emit(tx, ctx, WorkerEvent::SetupTokenApplied(Box::new(snap)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn handle_system_request(req: WorkerRequest, tx: &Sender<WorkerEvent>, ctx: &egui::Context) {
+    match req {
         WorkerRequest::SetSchedule { hours } => {
             emit(
                 tx,
@@ -1270,31 +1482,13 @@ async fn handle_request(
             if let Ok(mgr) = SaveManager::from_env() {
                 let dir = mgr.paths().data_dir.clone();
                 let _ = std::fs::create_dir_all(&dir);
-                if let Err(e) = Command::new("xdg-open").arg(&dir).spawn() {
-                    emit_toast(
-                        tx,
-                        ctx,
-                        ToastLevel::Error,
-                        format!("Could not open folder '{}': {e}", dir.display()),
-                    );
-                }
+                spawn_xdg_open(dir.to_string_lossy().into_owned(), tx, ctx);
             }
         }
 
         WorkerRequest::OpenFolder { path } => {
-            let target = if path.is_file() {
-                path.parent().map(PathBuf::from).unwrap_or(path)
-            } else {
-                path
-            };
-            if let Err(e) = Command::new("xdg-open").arg(&target).spawn() {
-                emit_toast(
-                    tx,
-                    ctx,
-                    ToastLevel::Error,
-                    format!("Could not open folder '{}': {e}", target.display()),
-                );
-            }
+            let target = resolve_open_folder_target(&path);
+            spawn_xdg_open(target.to_string_lossy().into_owned(), tx, ctx);
         }
 
         WorkerRequest::ClearCoverCache => {
@@ -1331,7 +1525,6 @@ async fn handle_request(
             .await;
             match res {
                 Ok(Ok((freed, m))) => {
-                    emit(tx, ctx, WorkerEvent::CoverCacheCleared);
                     emit(tx, ctx, WorkerEvent::MetricsLoaded(m));
                     emit_toast(
                         tx,
@@ -1345,11 +1538,37 @@ async fn handle_request(
             }
         }
 
+        WorkerRequest::OpenUrl { url } => open_external_url(&url, tx, ctx),
+        _ => {}
+    }
+}
+
+fn resolve_open_folder_target(path: &Path) -> PathBuf {
+    if path.is_file() {
+        path.parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+async fn handle_token_and_github_request(
+    req: WorkerRequest,
+    tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+    device_flow_abort: &mut Option<AbortHandle>,
+) {
+    match req {
         WorkerRequest::ExportSetupToken {
             options,
             master_passphrase,
         } => {
-            emit(tx, ctx, WorkerEvent::Busy(Some("Generating setup token...".into())));
+            emit(
+                tx,
+                ctx,
+                WorkerEvent::Busy(Some("Generating setup token...".into())),
+            );
             let res = tokio::task::spawn_blocking(move || {
                 let mgr = SaveManager::from_env()?;
                 let cfg = mgr.load_config()?;
@@ -1377,23 +1596,25 @@ async fn handle_request(
             token,
             master_passphrase,
         } => {
-            emit(tx, ctx, WorkerEvent::Busy(Some("Decoding setup token...".into())));
+            emit(
+                tx,
+                ctx,
+                WorkerEvent::Busy(Some("Decoding setup token...".into())),
+            );
             let res = tokio::task::spawn_blocking(move || {
                 setup_token::decode_setup_token(&token, master_passphrase.as_deref())
             })
             .await;
 
             match res {
-                Ok(Ok((payload, preview))) => {
-                    emit(
-                        tx,
-                        ctx,
-                        WorkerEvent::SetupTokenDecoded {
-                            payload: Box::new(payload),
-                            preview,
-                        },
-                    );
-                }
+                Ok(Ok((payload, preview))) => emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::SetupTokenDecoded {
+                        payload: Box::new(payload),
+                        preview,
+                    },
+                ),
                 Ok(Err(e)) => emit_toast(tx, ctx, ToastLevel::Error, format!("Decode failed: {e}")),
                 Err(e) => emit_toast(tx, ctx, ToastLevel::Error, format!("Worker panic: {e}")),
             }
@@ -1401,7 +1622,11 @@ async fn handle_request(
         }
 
         WorkerRequest::ApplySetupToken { payload, mode } => {
-            emit(tx, ctx, WorkerEvent::Busy(Some("Applying setup token...".into())));
+            emit(
+                tx,
+                ctx,
+                WorkerEvent::Busy(Some("Applying setup token...".into())),
+            );
             let res = tokio::task::spawn_blocking(move || {
                 let mgr = SaveManager::from_env()?;
                 setup_token::apply_setup_token(mgr.paths(), &payload, mode)
@@ -1455,7 +1680,7 @@ async fn handle_request(
                     tx,
                     ctx,
                     ToastLevel::Error,
-                    "Chưa có GitHub OAuth Client ID (bật Developer Mode > Cài đặt để nhập Client ID hoặc đặt biến SAVE_MANAGER_GITHUB_CLIENT_ID)",
+                    "Missing GitHub OAuth Client ID (configure in Developer Mode > Settings or set MEOSAVE_GITHUB_CLIENT_ID)",
                 );
                 return;
             };
@@ -1467,10 +1692,12 @@ async fn handle_request(
             );
             match github_auth::request_device_code(&client_id).await {
                 Ok(challenge) => {
-                    let _ = Command::new("xdg-open")
-                        .arg(&challenge.verification_uri)
-                        .spawn();
-                    emit(tx, ctx, WorkerEvent::GitHubDeviceChallenge(challenge.clone()));
+                    open_external_url(&challenge.verification_uri, tx, ctx);
+                    emit(
+                        tx,
+                        ctx,
+                        WorkerEvent::GitHubDeviceChallenge(challenge.clone()),
+                    );
                     emit(tx, ctx, WorkerEvent::Busy(None));
 
                     let tx_bg = tx.clone();
@@ -1562,113 +1789,7 @@ async fn handle_request(
             }
             emit(tx, ctx, WorkerEvent::GitHubDeviceFlowFinished);
         }
-
-        WorkerRequest::QuickPullFromCloud => {
-            emit(tx, ctx, WorkerEvent::Busy(Some("Loading games from cloud...".into())));
-            match SaveManager::from_env() {
-                Ok(mgr) => match mgr.list_configured_vaults().await {
-                    Ok(vaults) => {
-                        let chosen = mgr
-                            .load_config()
-                            .ok()
-                            .and_then(|c| c.vault)
-                            .map(|v| v.vault_name)
-                            .filter(|vn| vaults.iter().any(|x| x == vn))
-                            .or_else(|| vaults.into_iter().next());
-
-                        if let Some(target_vault) = chosen {
-                            match mgr.pull_configured_vault(Some(&target_vault)).await {
-                                Ok(report) => {
-                                    if let Ok(app_cfg) = mgr.load_config()
-                                        && app_cfg.settings.auto_fetch_steam_covers
-                                    {
-                                        for g in &app_cfg.games {
-                                            if let Some(appid) = g.steam_appid
-                                                && !mgr.paths().game_cover_file(&g.id).exists()
-                                                && let Ok(dest) = steam::download_steam_cover(
-                                                    mgr.paths(),
-                                                    &g.id,
-                                                    appid,
-                                                    None,
-                                                )
-                                                .await
-                                            {
-                                                let _ = mgr.update_game_metadata(
-                                                    &g.id,
-                                                    None,
-                                                    None,
-                                                    None,
-                                                    None,
-                                                    Some(Some(dest)),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    emit_toast(
-                                        tx,
-                                        ctx,
-                                        ToastLevel::Success,
-                                        format!(
-                                            "Loaded {} game(s) from cloud vault '{}'",
-                                            report.total_games_in_vault, report.vault_name
-                                        ),
-                                    );
-                                    if let Ok(snap) = load_snapshot(true).await {
-                                        emit(
-                                            tx,
-                                            ctx,
-                                            WorkerEvent::SnapshotLoaded(Box::new(snap)),
-                                        );
-                                    }
-                                }
-                                Err(e) => emit_toast(
-                                    tx,
-                                    ctx,
-                                    ToastLevel::Error,
-                                    format!("Cloud pull failed: {e}"),
-                                ),
-                            }
-                        } else {
-                            emit_toast(
-                                tx,
-                                ctx,
-                                ToastLevel::Info,
-                                "No saved games found on cloud yet",
-                            );
-                        }
-                    }
-                    Err(e) => emit_toast(
-                        tx,
-                        ctx,
-                        ToastLevel::Error,
-                        format!("Could not read cloud: {e}"),
-                    ),
-                },
-                Err(e) => emit_toast(tx, ctx, ToastLevel::Error, format!("Init error: {e}")),
-            }
-            emit(tx, ctx, WorkerEvent::Busy(None));
-        }
-
-        WorkerRequest::DisconnectVault => {
-            let res = tokio::task::spawn_blocking(|| {
-                let mgr = SaveManager::from_env()?;
-                let mut cfg = mgr.load_config()?;
-                cfg.vault = None;
-                mgr.save_config(&cfg)
-            })
-            .await;
-            if let Ok(Ok(())) = res {
-                emit(tx, ctx, WorkerEvent::GitHubQuotaLoaded(None));
-                emit_toast(tx, ctx, ToastLevel::Info, "Disconnected cloud account");
-                if let Ok(snap) = load_snapshot(false).await {
-                    emit(tx, ctx, WorkerEvent::SetupTokenApplied(Box::new(snap)));
-                }
-            }
-        }
-
-        WorkerRequest::OpenUrl { url } => {
-            let _ = Command::new("xdg-open").arg(&url).spawn();
-        }
+        _ => {}
     }
 }
 
@@ -1677,18 +1798,27 @@ async fn poll_game_exits(
     tx: &Sender<WorkerEvent>,
     ctx: &egui::Context,
 ) {
-    let Ok(mgr) = SaveManager::from_env() else {
+    let scan = tokio::task::spawn_blocking(|| {
+        let mgr = SaveManager::from_env().ok()?;
+        let cfg = mgr.load_config().ok()?;
+        if !cfg.games.iter().any(|g| g.is_linked() && g.backup_on_exit) {
+            return Some((cfg, None));
+        }
+        let current = process_watch::detect_running_games(&cfg.games);
+        Some((cfg, Some(current)))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((cfg, current_opt)) = scan else {
         return;
     };
-    let Ok(cfg) = mgr.load_config() else {
-        return;
-    };
-    if !cfg.games.iter().any(|g| g.is_linked() && g.backup_on_exit) {
+    let Some(current) = current_opt else {
         prev_running.clear();
         return;
-    }
+    };
 
-    let current = process_watch::detect_running_games(&cfg.games);
     let exited: Vec<String> = prev_running
         .iter()
         .filter(|id| !current.contains(*id))
@@ -1700,7 +1830,6 @@ async fn poll_game_exits(
         return;
     }
 
-    // Brief grace delay so the game finishes flushing save files to disk before archiving.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let mut did_sync = false;

@@ -106,12 +106,27 @@ pub fn placeholder_gradient(seed: &str) -> (Color32, Color32) {
         acc.wrapping_mul(33).wrapping_add(u32::from(b))
     });
     const PALETTES: [(Color32, Color32); 6] = [
-        (Color32::from_rgb(30, 58, 138), Color32::from_rgb(17, 24, 39)),
-        (Color32::from_rgb(88, 28, 135), Color32::from_rgb(24, 24, 37)),
+        (
+            Color32::from_rgb(30, 58, 138),
+            Color32::from_rgb(17, 24, 39),
+        ),
+        (
+            Color32::from_rgb(88, 28, 135),
+            Color32::from_rgb(24, 24, 37),
+        ),
         (Color32::from_rgb(6, 78, 59), Color32::from_rgb(17, 24, 39)),
-        (Color32::from_rgb(124, 45, 18), Color32::from_rgb(24, 24, 27)),
-        (Color32::from_rgb(12, 74, 110), Color32::from_rgb(15, 23, 42)),
-        (Color32::from_rgb(131, 24, 67), Color32::from_rgb(24, 24, 32)),
+        (
+            Color32::from_rgb(124, 45, 18),
+            Color32::from_rgb(24, 24, 27),
+        ),
+        (
+            Color32::from_rgb(12, 74, 110),
+            Color32::from_rgb(15, 23, 42),
+        ),
+        (
+            Color32::from_rgb(131, 24, 67),
+            Color32::from_rgb(24, 24, 32),
+        ),
     ];
     PALETTES[(hash as usize) % PALETTES.len()]
 }

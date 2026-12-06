@@ -3,6 +3,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
 use rand::rngs::OsRng;
+use zeroize::Zeroize;
 
 use crate::error::{Result, SaveManagerError};
 
@@ -31,8 +32,10 @@ pub fn encrypt_bytes(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let key = derive_key(passphrase, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let mut key = derive_key(passphrase, &salt)?;
+    let cipher = Aes256Gcm::new_from_slice(&key);
+    key.zeroize();
+    let cipher = cipher
         .map_err(|e| SaveManagerError::Crypto(format!("Failed initializing AES-256-GCM: {e}")))?;
 
     let mut header = Vec::with_capacity(HEADER_LEN);
@@ -80,8 +83,10 @@ pub fn decrypt_bytes(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     let nonce_bytes = &data[MAGIC_HEADER.len() + SALT_LEN..HEADER_LEN];
     let ciphertext = &data[HEADER_LEN..];
 
-    let key = derive_key(passphrase, salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let mut key = derive_key(passphrase, salt)?;
+    let cipher = Aes256Gcm::new_from_slice(&key);
+    key.zeroize();
+    let cipher = cipher
         .map_err(|e| SaveManagerError::Crypto(format!("Failed initializing AES-256-GCM: {e}")))?;
 
     let nonce = Nonce::from_slice(nonce_bytes);

@@ -41,11 +41,23 @@ pub fn generate_service_unit_with_mode(exec_binary: &Path, via_appimage: bool) -
             "CLI binary path cannot be empty".to_string(),
         ));
     }
+    if exec_str.contains('\n') || exec_str.contains('\r') || exec_str.contains('\0') {
+        return Err(SaveManagerError::Schedule(
+            "CLI binary path must not contain control characters or newlines".to_string(),
+        ));
+    }
 
-    let formatted_exec = if exec_str.contains(char::is_whitespace) {
-        format!("\"{exec_str}\"")
+    let escaped_specifiers = exec_str.replace('%', "%%");
+    let needs_quoting = escaped_specifiers
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'));
+    let formatted_exec = if needs_quoting {
+        let escaped = escaped_specifiers
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        format!("\"{escaped}\"")
     } else {
-        exec_str.to_string()
+        escaped_specifiers
     };
 
     let args = if via_appimage {

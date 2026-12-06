@@ -100,7 +100,7 @@ impl CloudProviderPreset {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VaultFormState {
     pub preset: CloudProviderPreset,
     pub vault_name: String,
@@ -128,6 +128,25 @@ pub struct VaultFormState {
 
     pub discovered_vaults: Vec<String>,
     pub selected_discovered_vault: Option<String>,
+}
+
+impl std::fmt::Debug for VaultFormState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultFormState")
+            .field("preset", &self.preset)
+            .field("vault_name", &self.vault_name)
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_secret_key", &"[REDACTED]")
+            .field("webdav_endpoint", &self.webdav_endpoint)
+            .field("webdav_password", &"[REDACTED]")
+            .field("github_owner", &self.github_owner)
+            .field("github_repo", &self.github_repo)
+            .field("github_token", &"[REDACTED]")
+            .field("encryption_enabled", &self.encryption_enabled)
+            .field("encryption_passphrase", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Default for VaultFormState {
@@ -296,9 +315,7 @@ impl VaultFormState {
                     || self.webdav_username.trim().is_empty()
                     || self.webdav_password.trim().is_empty()
                 {
-                    return Err(
-                        "WebDAV URL, Username, and App Password are required".to_string()
-                    );
+                    return Err("WebDAV URL, Username, and App Password are required".to_string());
                 }
                 CloudBackendConfig::WebDav {
                     endpoint: self.webdav_endpoint.trim().to_string(),
@@ -464,6 +481,17 @@ pub struct DeleteConfirmModal {
     pub delete_backups: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestructiveAction {
+    DisconnectVault,
+    ClearSafetySnapshots,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfirmActionModal {
+    pub action: Option<DestructiveAction>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SetupTokenUiState {
     pub export_options: TokenExportOptions,
@@ -520,7 +548,7 @@ pub fn parse_ignore_csv(raw: &str) -> Vec<String> {
 }
 
 pub fn format_display_timestamp(ts: &str) -> String {
-    if ts.len() >= 15 && ts.as_bytes().get(8) == Some(&b'T') {
+    if ts.is_ascii() && ts.len() >= 15 && ts.as_bytes().get(8) == Some(&b'T') {
         format!(
             "{}-{}-{} {}:{}:{} UTC",
             &ts[0..4],

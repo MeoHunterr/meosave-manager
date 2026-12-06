@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -8,7 +10,11 @@ use crate::error::{Result, SaveManagerError};
 use crate::storage::{CloudStorage, normalize_remote_path};
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
-const USER_AGENT: &str = "meosave-manager/0.1";
+const USER_AGENT: &str = concat!("meosave-manager/", env!("CARGO_PKG_VERSION"));
+const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const GITHUB_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// GitHub Contents API hard-rejects blobs above 100 MiB (95 MiB margin accounts for overhead).
+const GITHUB_MAX_BLOB_BYTES: usize = 95 * 1024 * 1024;
 /// GitHub recommended soft size limit per repository (1,024 MiB = 1 GiB).
 pub const GITHUB_RECOMMENDED_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -76,6 +82,8 @@ impl GitHubStorage {
     ) -> Result<Self> {
         let client = Client::builder()
             .user_agent(USER_AGENT)
+            .connect_timeout(GITHUB_CONNECT_TIMEOUT)
+            .timeout(GITHUB_REQUEST_TIMEOUT)
             .build()
             .map_err(|e| {
                 SaveManagerError::Cloud(format!("Failed building GitHub HTTP client: {e}"))
@@ -91,13 +99,23 @@ impl GitHubStorage {
         })
     }
 
+    fn repo_api_prefix(&self) -> String {
+        format!(
+            "{}/repos/{}/{}",
+            self.api_base,
+            percent_encode_segment(&self.owner),
+            percent_encode_segment(&self.repo),
+        )
+    }
+
     fn contents_url(&self, path: &str) -> String {
         let key = normalize_remote_path(path);
         let encoded = encode_path_segments(&key);
-        format!(
-            "{}/repos/{}/{}/contents/{}",
-            self.api_base, self.owner, self.repo, encoded
-        )
+        format!("{}/contents/{}", self.repo_api_prefix(), encoded)
+    }
+
+    fn encoded_branch(&self) -> String {
+        percent_encode_segment(&self.branch)
     }
 
     fn auth_header(&self) -> String {
@@ -106,7 +124,7 @@ impl GitHubStorage {
 
     /// Fetch the Git blob SHA for an existing path, or `None` if it does not exist.
     async fn fetch_file_sha(&self, path: &str) -> Result<Option<String>> {
-        let url = format!("{}?ref={}", self.contents_url(path), self.branch);
+        let url = format!("{}?ref={}", self.contents_url(path), self.encoded_branch());
         let resp = self
             .client
             .get(&url)
@@ -138,8 +156,9 @@ impl GitHubStorage {
     /// Fallback download via Git Blobs API with raw accept header when needed.
     async fn download_blob_raw(&self, sha: &str) -> Result<Vec<u8>> {
         let url = format!(
-            "{}/repos/{}/{}/git/blobs/{}",
-            self.api_base, self.owner, self.repo, sha
+            "{}/git/blobs/{}",
+            self.repo_api_prefix(),
+            percent_encode_segment(sha)
         );
         let resp = self
             .client
@@ -169,7 +188,7 @@ impl GitHubStorage {
     /// Combines `GET /repos/{owner}/{repo}` (`size` in KiB) with the live recursive Git tree blob sum
     /// so newly pushed saves are reflected immediately without waiting for GitHub's cached repo size.
     pub async fn fetch_repo_quota(&self) -> Result<GitHubQuotaInfo> {
-        let url = format!("{}/repos/{}/{}", self.api_base, self.owner, self.repo);
+        let url = self.repo_api_prefix();
         let resp = self
             .client
             .get(&url)
@@ -206,8 +225,9 @@ impl GitHubStorage {
 
     async fn fetch_live_tree_bytes(&self) -> Option<u64> {
         let url = format!(
-            "{}/repos/{}/{}/git/trees/{}?recursive=1",
-            self.api_base, self.owner, self.repo, self.branch
+            "{}/git/trees/{}?recursive=1",
+            self.repo_api_prefix(),
+            self.encoded_branch()
         );
         let resp = self
             .client
@@ -257,6 +277,8 @@ struct GitHubDeleteBody<'a> {
 #[derive(Deserialize)]
 struct GitHubTreeResponse {
     tree: Vec<GitHubTreeEntry>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +306,12 @@ struct GitHubRepoPermissions {
 impl CloudStorage for GitHubStorage {
     async fn put(&self, path: &str, data: Vec<u8>) -> Result<()> {
         let key = normalize_remote_path(path);
+        if data.len() > GITHUB_MAX_BLOB_BYTES {
+            return Err(SaveManagerError::Cloud(format!(
+                "Archive '{key}' ({:.1} MiB) exceeds GitHub's single-file upload limit (~95 MiB). Consider Cloudflare R2, Backblaze B2, or WebDAV for very large saves.",
+                data.len() as f64 / (1024.0 * 1024.0)
+            )));
+        }
         let existing_sha = self.fetch_file_sha(&key).await?;
         let encoded = BASE64_STANDARD.encode(&data);
 
@@ -303,7 +331,9 @@ impl CloudStorage for GitHubStorage {
             .json(&body)
             .send()
             .await
-            .map_err(|e| SaveManagerError::Cloud(format!("GitHub upload failed for '{key}': {e}")))?;
+            .map_err(|e| {
+                SaveManagerError::Cloud(format!("GitHub upload failed for '{key}': {e}"))
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -318,7 +348,7 @@ impl CloudStorage for GitHubStorage {
 
     async fn get(&self, path: &str) -> Result<Vec<u8>> {
         let key = normalize_remote_path(path);
-        let url = format!("{}?ref={}", self.contents_url(&key), self.branch);
+        let url = format!("{}?ref={}", self.contents_url(&key), self.encoded_branch());
 
         // Request raw binary directly (`Accept: application/vnd.github.raw`) to support files 1MB..100MB.
         let resp = self
@@ -405,8 +435,9 @@ impl CloudStorage for GitHubStorage {
 
         // Use Git Trees API (recursive=1) to list all matching files in one API call.
         let url = format!(
-            "{}/repos/{}/{}/git/trees/{}?recursive=1",
-            self.api_base, self.owner, self.repo, self.branch
+            "{}/git/trees/{}?recursive=1",
+            self.repo_api_prefix(),
+            self.encoded_branch()
         );
         let resp = self
             .client
@@ -435,6 +466,13 @@ impl CloudStorage for GitHubStorage {
             .await
             .map_err(|e| SaveManagerError::Cloud(format!("Invalid GitHub tree JSON: {e}")))?;
 
+        if tree_resp.truncated {
+            return Err(SaveManagerError::Cloud(
+                "GitHub repository tree response was truncated; repository has too many objects"
+                    .to_string(),
+            ));
+        }
+
         let mut files: Vec<String> = tree_resp
             .tree
             .into_iter()
@@ -451,7 +489,7 @@ impl CloudStorage for GitHubStorage {
     }
 
     async fn test_connection(&self) -> Result<()> {
-        let url = format!("{}/repos/{}/{}", self.api_base, self.owner, self.repo);
+        let url = self.repo_api_prefix();
         let resp = self
             .client
             .get(&url)

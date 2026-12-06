@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use chrono::Utc;
 use tempfile::Builder;
 
-use crate::config::{load_config, save_config};
+use crate::config::{load_config, normalize_unicode_key, update_config_locked};
 use crate::crypto;
 use crate::error::{Result, SaveManagerError};
-use crate::manager::{load_local_index, save_local_index};
+use crate::manager::{load_local_index, upsert_local_index_entry};
 use crate::model::{
     BackupVersion, GameEntry, ManifestGameEntry, VaultManifest, parse_timestamp_from_filename,
 };
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, validate_safe_archive_filename, validate_safe_id};
 use crate::storage::CloudStorage;
 
 #[derive(Debug, Clone)]
@@ -49,7 +49,7 @@ pub async fn list_vaults(storage: &dyn CloudStorage) -> Result<Vec<String>> {
         if let Some(rest) = trimmed.strip_prefix("vault/")
             && let Some((vault_name, tail)) = rest.split_once('/')
             && tail == "manifest.json"
-            && !vault_name.is_empty()
+            && validate_safe_id(vault_name, "vault_name").is_ok()
         {
             names.insert(vault_name.to_string());
         }
@@ -62,10 +62,12 @@ pub async fn fetch_manifest(
     storage: &dyn CloudStorage,
     vault_name: &str,
 ) -> Result<Option<VaultManifest>> {
+    validate_safe_id(vault_name, "vault_name")?;
     let path = manifest_remote_path(vault_name);
     match storage.get(&path).await {
         Ok(bytes) => {
             let manifest: VaultManifest = serde_json::from_slice(&bytes)?;
+            validate_manifest(&manifest)?;
             Ok(Some(manifest))
         }
         Err(SaveManagerError::BackupNotFound(_)) => Ok(None),
@@ -73,16 +75,36 @@ pub async fn fetch_manifest(
     }
 }
 
+fn validate_manifest(manifest: &VaultManifest) -> Result<()> {
+    validate_safe_id(&manifest.vault_name, "manifest vault_name")?;
+    for (key, entry) in &manifest.games {
+        validate_safe_id(key, "manifest game key")?;
+        validate_safe_id(&entry.id, "manifest game id")?;
+        if key != &entry.id {
+            return Err(SaveManagerError::Config(format!(
+                "Manifest game key '{key}' does not match entry id '{}'",
+                entry.id
+            )));
+        }
+        for ver in &entry.backups {
+            validate_safe_id(&ver.timestamp, "backup timestamp")?;
+            validate_safe_archive_filename(&ver.filename)?;
+        }
+    }
+    Ok(())
+}
+
 /// Persist `manifest.json` to cloud storage.
 pub async fn write_manifest(storage: &dyn CloudStorage, manifest: &VaultManifest) -> Result<()> {
+    validate_manifest(manifest)?;
     let path = manifest_remote_path(&manifest.vault_name);
     let data = serde_json::to_vec_pretty(manifest)?;
     storage.put(&path, data).await
 }
 
 /// Push local backups to the cloud vault.
-/// Always reads and merges the existing cloud `manifest.json` before writing back so games
-/// synced from other machines are preserved.
+/// Always merges existing cloud `manifest.json`, uploads new backups and writes the manifest
+/// BEFORE deleting pruned remote archives, and skips redundant manifest writes when unchanged.
 pub async fn push_vault(
     paths: &AppPaths,
     storage: &dyn CloudStorage,
@@ -90,20 +112,21 @@ pub async fn push_vault(
     game_filter: Option<&str>,
     passphrase: Option<&str>,
 ) -> Result<VaultPushReport> {
+    validate_safe_id(vault_name, "vault_name")?;
     let config = load_config(paths)?;
 
-    // Always read & merge existing cloud manifest before overwriting.
-    let mut manifest = fetch_manifest(storage, vault_name)
-        .await?
-        .unwrap_or_else(|| VaultManifest::new(vault_name));
+    let existing_manifest = fetch_manifest(storage, vault_name).await?;
+    let manifest_existed = existing_manifest.is_some();
+    let mut manifest = existing_manifest.unwrap_or_else(|| VaultManifest::new(vault_name));
     manifest.vault_name = vault_name.to_string();
 
     let target_games: Vec<&GameEntry> = match game_filter {
         Some(sel) => {
+            let sel_norm = normalize_unicode_key(sel);
             let found = config
                 .games
                 .iter()
-                .find(|g| g.id == sel || g.name.eq_ignore_ascii_case(sel))
+                .find(|g| g.id == sel || normalize_unicode_key(&g.name) == sel_norm)
                 .ok_or_else(|| SaveManagerError::GameNotFound(sel.to_string()))?;
             vec![found]
         }
@@ -113,16 +136,18 @@ pub async fn push_vault(
     let mut uploaded_backups = 0usize;
     let mut pruned_remote_backups = 0usize;
     let mut games_synced = 0usize;
+    let mut manifest_dirty = !manifest_existed && !target_games.is_empty();
+    let mut deferred_deletes: Vec<String> = Vec::new();
 
     for game in target_games {
+        validate_safe_id(&game.id, "game id")?;
         let local_versions = load_local_index(paths, &game.id)?;
-        if local_versions.is_empty() && !manifest.games.contains_key(&game.id) {
-            // Still register game metadata in manifest even if no backups yet, only if linked.
-            if !game.is_linked() {
-                continue;
-            }
+        if local_versions.is_empty() && !manifest.games.contains_key(&game.id) && !game.is_linked()
+        {
+            continue;
         }
 
+        let is_new_entry = !manifest.games.contains_key(&game.id);
         let entry = manifest
             .games
             .entry(game.id.clone())
@@ -139,7 +164,17 @@ pub async fn push_vault(
                 backups: Vec::new(),
             });
 
-        // Merge metadata without losing remote backups from other machines.
+        if is_new_entry
+            || entry.name != game.name
+            || entry.is_dir != game.is_dir
+            || (game.file_name.is_some() && entry.file_name != game.file_name)
+            || (game.steam_appid.is_some() && entry.steam_appid != game.steam_appid)
+            || entry.ignore_patterns != game.ignore_patterns
+            || entry.max_backups != game.max_backups
+        {
+            manifest_dirty = true;
+        }
+
         entry.name = game.name.clone();
         entry.is_dir = game.is_dir;
         if game.file_name.is_some() {
@@ -161,33 +196,16 @@ pub async fn push_vault(
         let max_keep = game.max_backups.max(1);
         let backups_dir = paths.game_backups_dir(&game.id);
 
-        // Determine the newest `max_keep` timestamps across remote + uploadable local backups.
         let mut all_timestamps: BTreeSet<String> = merged_by_ts.keys().cloned().collect();
         for local_ver in &local_versions {
             if backups_dir.join(&local_ver.filename).exists() {
                 all_timestamps.insert(local_ver.timestamp.clone());
             }
         }
-        let keep_timestamps: BTreeSet<String> = all_timestamps
-            .into_iter()
-            .rev()
-            .take(max_keep)
-            .collect();
+        let keep_timestamps: BTreeSet<String> =
+            all_timestamps.into_iter().rev().take(max_keep).collect();
 
-        // Prune older remote backups before uploading new ones so cloud stays within `max_backups`.
-        let stale_remote_keys: Vec<String> = merged_by_ts
-            .keys()
-            .filter(|ts| !keep_timestamps.contains(*ts))
-            .cloned()
-            .collect();
-        for ts in stale_remote_keys {
-            if let Some(old) = merged_by_ts.remove(&ts) {
-                let remote_key = save_remote_path(vault_name, &game.id, &old.filename);
-                storage.delete(&remote_key).await?;
-                pruned_remote_backups += 1;
-            }
-        }
-
+        // Upload all new backups FIRST before pruning older remote copies so mid-transfer failures never lose retention.
         for local_ver in &local_versions {
             if !keep_timestamps.contains(&local_ver.timestamp)
                 || merged_by_ts.contains_key(&local_ver.timestamp)
@@ -199,19 +217,28 @@ pub async fn push_vault(
                 continue;
             }
 
-            let raw_bytes = fs::read(&local_file)?;
-            let (payload, remote_filename, encrypted) = match passphrase {
-                Some(pass) => {
-                    let enc = crypto::encrypt_bytes(&raw_bytes, pass)?;
-                    (enc, format!("{}.tar.zst.enc", local_ver.timestamp), true)
+            let pass_owned = passphrase.map(ToString::to_string);
+            let ts_owned = local_ver.timestamp.clone();
+            let (payload, remote_filename, encrypted) = tokio::task::spawn_blocking(move || {
+                let raw_bytes = fs::read(&local_file)?;
+                match pass_owned {
+                    Some(pass) => {
+                        let enc = crypto::encrypt_bytes(&raw_bytes, &pass)?;
+                        Ok::<_, SaveManagerError>((enc, format!("{ts_owned}.tar.zst.enc"), true))
+                    }
+                    None => Ok((raw_bytes, format!("{ts_owned}.tar.zst"), false)),
                 }
-                None => (raw_bytes, format!("{}.tar.zst", local_ver.timestamp), false),
-            };
+            })
+            .await
+            .map_err(|e| {
+                SaveManagerError::Cloud(format!("Background encryption task failed: {e}"))
+            })??;
 
             let remote_key = save_remote_path(vault_name, &game.id, &remote_filename);
             let uploaded_size = payload.len() as u64;
             storage.put(&remote_key, payload).await?;
             uploaded_backups += 1;
+            manifest_dirty = true;
 
             merged_by_ts.insert(
                 local_ver.timestamp.clone(),
@@ -225,6 +252,19 @@ pub async fn push_vault(
             );
         }
 
+        // Collect stale remote archives to delete ONLY AFTER manifest.json has been safely updated.
+        let stale_remote_keys: Vec<String> = merged_by_ts
+            .keys()
+            .filter(|ts| !keep_timestamps.contains(*ts))
+            .cloned()
+            .collect();
+        for ts in stale_remote_keys {
+            if let Some(old) = merged_by_ts.remove(&ts) {
+                deferred_deletes.push(save_remote_path(vault_name, &game.id, &old.filename));
+                manifest_dirty = true;
+            }
+        }
+
         let mut all_versions: Vec<BackupVersion> = merged_by_ts.into_values().collect();
         all_versions.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
 
@@ -232,13 +272,12 @@ pub async fn push_vault(
             let excess = all_versions.len() - max_keep;
             let to_delete: Vec<BackupVersion> = all_versions.drain(..excess).collect();
             for old in to_delete {
-                let remote_key = save_remote_path(vault_name, &game.id, &old.filename);
-                storage.delete(&remote_key).await?;
-                pruned_remote_backups += 1;
+                deferred_deletes.push(save_remote_path(vault_name, &game.id, &old.filename));
+                manifest_dirty = true;
             }
         }
 
-        // Reconcile any orphaned remote archives for this game not in the kept `max_keep` set.
+        // Check for orphaned remote archives only when we uploaded, pruned, or have a game in manifest.
         let kept_remote_keys: BTreeSet<String> = all_versions
             .iter()
             .map(|v| save_remote_path(vault_name, &game.id, &v.filename))
@@ -249,28 +288,48 @@ pub async fn push_vault(
                 let norm = remote_path.trim_start_matches('/');
                 if (norm.ends_with(".tar.zst") || norm.ends_with(".tar.zst.enc"))
                     && !kept_remote_keys.contains(norm)
+                    && !deferred_deletes.iter().any(|k| k == norm)
                 {
-                    let _ = storage.delete(norm).await;
-                    pruned_remote_backups += 1;
+                    deferred_deletes.push(norm.to_string());
                 }
             }
         }
 
         if let Some(latest) = all_versions.last() {
-            entry.last_hash = Some(latest.hash.clone());
-            // Keep whichever timestamp is newer between existing manifest and local game.
+            if entry.last_hash.as_deref() != Some(latest.hash.as_str()) {
+                entry.last_hash = Some(latest.hash.clone());
+                manifest_dirty = true;
+            }
             match (entry.last_backup_at, game.last_backup_at) {
-                (Some(a), Some(b)) => entry.last_backup_at = Some(a.max(b)),
-                (None, Some(b)) => entry.last_backup_at = Some(b),
+                (Some(a), Some(b)) if b > a => {
+                    entry.last_backup_at = Some(b);
+                    manifest_dirty = true;
+                }
+                (None, Some(b)) => {
+                    entry.last_backup_at = Some(b);
+                    manifest_dirty = true;
+                }
                 _ => {}
             }
         }
-        entry.backups = all_versions;
+        if entry.backups != all_versions {
+            entry.backups = all_versions;
+            manifest_dirty = true;
+        }
         games_synced += 1;
     }
 
-    manifest.updated_at = Utc::now();
-    write_manifest(storage, &manifest).await?;
+    if manifest_dirty {
+        manifest.updated_at = Utc::now();
+        write_manifest(storage, &manifest).await?;
+    }
+
+    // Prune obsolete/orphaned remote files after the new manifest is durably persisted.
+    for remote_key in deferred_deletes {
+        if storage.delete(&remote_key).await.is_ok() {
+            pruned_remote_backups += 1;
+        }
+    }
 
     Ok(VaultPushReport {
         vault_name: vault_name.to_string(),
@@ -287,54 +346,55 @@ pub async fn pull_vault(
     storage: &dyn CloudStorage,
     vault_name: &str,
 ) -> Result<VaultPullReport> {
+    validate_safe_id(vault_name, "vault_name")?;
     let manifest = fetch_manifest(storage, vault_name)
         .await?
         .ok_or_else(|| SaveManagerError::VaultNotFound(vault_name.to_string()))?;
 
-    let mut config = load_config(paths)?;
-    let mut newly_added_unlinked = Vec::new();
-    let mut already_present = Vec::new();
+    let (newly_added_unlinked, already_present) = update_config_locked(paths, |config| {
+        let mut newly_added_unlinked = Vec::new();
+        let mut already_present = Vec::new();
 
-    for (game_id, remote) in &manifest.games {
-        if let Some(existing) = config.games.iter_mut().find(|g| &g.id == game_id) {
-            // Preserve existing `local_path`; refresh shared config metadata.
-            existing.name = remote.name.clone();
-            existing.ignore_patterns = remote.ignore_patterns.clone();
-            existing.max_backups = remote.max_backups;
-            if existing.file_name.is_none() {
-                existing.file_name = remote.file_name.clone();
+        for (game_id, remote) in &manifest.games {
+            validate_safe_id(game_id, "manifest game id")?;
+            if let Some(existing) = config.games.iter_mut().find(|g| &g.id == game_id) {
+                existing.name = remote.name.clone();
+                existing.ignore_patterns = remote.ignore_patterns.clone();
+                existing.max_backups = remote.max_backups.max(1);
+                if existing.file_name.is_none() {
+                    existing.file_name = remote.file_name.clone();
+                }
+                if existing.steam_appid.is_none() {
+                    existing.steam_appid = remote.steam_appid;
+                }
+                if existing.local_path.is_none() {
+                    existing.last_hash = remote.last_hash.clone();
+                    existing.last_backup_at = remote.last_backup_at;
+                }
+                already_present.push(game_id.clone());
+            } else {
+                config.games.push(GameEntry {
+                    id: remote.id.clone(),
+                    name: remote.name.clone(),
+                    local_path: None,
+                    is_dir: remote.is_dir,
+                    file_name: remote.file_name.clone(),
+                    ignore_patterns: remote.ignore_patterns.clone(),
+                    max_backups: remote.max_backups.max(1),
+                    last_hash: remote.last_hash.clone(),
+                    last_backup_at: remote.last_backup_at,
+                    steam_appid: remote.steam_appid,
+                    cover_path: None,
+                    auto_sync: None,
+                    schedule_interval_hours: None,
+                    backup_on_exit: false,
+                    process_name: None,
+                });
+                newly_added_unlinked.push(game_id.clone());
             }
-            if existing.steam_appid.is_none() {
-                existing.steam_appid = remote.steam_appid;
-            }
-            if existing.local_path.is_none() {
-                existing.last_hash = remote.last_hash.clone();
-                existing.last_backup_at = remote.last_backup_at;
-            }
-            already_present.push(game_id.clone());
-        } else {
-            config.games.push(GameEntry {
-                id: remote.id.clone(),
-                name: remote.name.clone(),
-                local_path: None,
-                is_dir: remote.is_dir,
-                file_name: remote.file_name.clone(),
-                ignore_patterns: remote.ignore_patterns.clone(),
-                max_backups: remote.max_backups,
-                last_hash: remote.last_hash.clone(),
-                last_backup_at: remote.last_backup_at,
-                steam_appid: remote.steam_appid,
-                cover_path: None,
-                auto_sync: None,
-                schedule_interval_hours: None,
-                backup_on_exit: false,
-                process_name: None,
-            });
-            newly_added_unlinked.push(game_id.clone());
         }
-    }
-
-    save_config(paths, &config)?;
+        Ok((newly_added_unlinked, already_present))
+    })?;
 
     Ok(VaultPullReport {
         vault_name: vault_name.to_string(),
@@ -354,6 +414,12 @@ pub async fn download_backup_to_local(
     requested_version: Option<&str>,
     passphrase: Option<&str>,
 ) -> Result<(BackupVersion, PathBuf)> {
+    validate_safe_id(vault_name, "vault_name")?;
+    validate_safe_id(game_id, "game id")?;
+    if let Some(ts) = requested_version {
+        validate_safe_id(ts, "requested version")?;
+    }
+
     let manifest = fetch_manifest(storage, vault_name)
         .await?
         .ok_or_else(|| SaveManagerError::VaultNotFound(vault_name.to_string()))?;
@@ -377,52 +443,59 @@ pub async fn download_backup_to_local(
                 SaveManagerError::BackupNotFound(format!("No cloud backups for '{game_id}'"))
             })?,
     };
+    validate_safe_archive_filename(&remote_ver.filename)?;
 
     let remote_key = save_remote_path(vault_name, game_id, &remote_ver.filename);
     let raw_bytes = storage.get(&remote_key).await?;
 
-    let plaintext_archive = if remote_ver.encrypted || crypto::is_encrypted_payload(&raw_bytes) {
-        let pass = passphrase.ok_or_else(|| {
-            SaveManagerError::Crypto(
-                "Backup is encrypted; provide a passphrase via config or SAVE_MANAGER_PASSPHRASE"
-                    .to_string(),
-            )
-        })?;
-        crypto::decrypt_bytes(&raw_bytes, pass)?
-    } else {
-        raw_bytes
-    };
-
-    let backups_dir = paths.game_backups_dir(game_id);
-    fs::create_dir_all(&backups_dir)?;
-
+    let is_encrypted = remote_ver.encrypted || crypto::is_encrypted_payload(&raw_bytes);
+    let pass_owned = passphrase.map(ToString::to_string);
     let ts = parse_timestamp_from_filename(&remote_ver.filename)
         .unwrap_or_else(|| remote_ver.timestamp.clone());
-    let local_filename = format!("{ts}.tar.zst");
-    let local_dest = backups_dir.join(&local_filename);
+    validate_safe_id(&ts, "backup timestamp")?;
 
-    let mut tmp = Builder::new()
-        .prefix(".dl-")
-        .suffix(".tmp")
-        .tempfile_in(&backups_dir)?;
-    tmp.write_all(&plaintext_archive)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&local_dest).map_err(|e| e.error)?;
+    let remote_hash = remote_ver.hash.clone();
+    let paths_owned = paths.clone();
+    let game_id_owned = game_id.to_string();
 
-    let local_ver = BackupVersion {
-        timestamp: ts,
-        hash: remote_ver.hash.clone(),
-        size_bytes: plaintext_archive.len() as u64,
-        filename: local_filename,
-        encrypted: false,
-    };
+    tokio::task::spawn_blocking(move || {
+        let plaintext_archive = if is_encrypted {
+            let pass = pass_owned.as_deref().ok_or_else(|| {
+                SaveManagerError::Crypto(
+                    "Backup is encrypted; provide a passphrase via config or MEOSAVE_PASSPHRASE"
+                        .to_string(),
+                )
+            })?;
+            crypto::decrypt_bytes(&raw_bytes, pass)?
+        } else {
+            raw_bytes
+        };
 
-    let mut local_index = load_local_index(paths, game_id)?;
-    if !local_index.iter().any(|b| b.timestamp == local_ver.timestamp) {
-        local_index.push(local_ver.clone());
-        local_index.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-        save_local_index(paths, game_id, &local_index)?;
-    }
+        let backups_dir = paths_owned.game_backups_dir(&game_id_owned);
+        fs::create_dir_all(&backups_dir)?;
 
-    Ok((local_ver, local_dest))
+        let local_filename = format!("{ts}.tar.zst");
+        let local_dest = backups_dir.join(&local_filename);
+
+        let mut tmp = Builder::new()
+            .prefix(".dl-")
+            .suffix(".tmp")
+            .tempfile_in(&backups_dir)?;
+        tmp.write_all(&plaintext_archive)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&local_dest).map_err(|e| e.error)?;
+
+        let local_ver = BackupVersion {
+            timestamp: ts,
+            hash: remote_hash,
+            size_bytes: plaintext_archive.len() as u64,
+            filename: local_filename,
+            encrypted: false,
+        };
+
+        upsert_local_index_entry(&paths_owned, &game_id_owned, local_ver.clone())?;
+        Ok((local_ver, local_dest))
+    })
+    .await
+    .map_err(|e| SaveManagerError::Cloud(format!("Background decryption task failed: {e}")))?
 }

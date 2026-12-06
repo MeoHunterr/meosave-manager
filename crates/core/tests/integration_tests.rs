@@ -20,7 +20,11 @@ fn create_complex_save_dir(dir: &Path) {
     fs::create_dir_all(dir.join("slot1/world")).unwrap();
     fs::create_dir_all(dir.join("cache/shaders")).unwrap();
 
-    fs::write(dir.join("profile.dat"), b"PROFILE_V1_BINARY\x00\x01\x02\xFF").unwrap();
+    fs::write(
+        dir.join("profile.dat"),
+        b"PROFILE_V1_BINARY\x00\x01\x02\xFF",
+    )
+    .unwrap();
     fs::write(dir.join("slot1/save.sav"), b"LEVEL=42;GOLD=9999").unwrap();
     fs::write(dir.join("slot1/world/chunk_0.bin"), vec![0xAB; 4096]).unwrap();
 
@@ -52,7 +56,11 @@ fn test_add_single_file_and_complex_dir_with_ignores_and_0600_config() {
 
     let single_file = home.path().join("games/celeste/0.celeste");
     fs::create_dir_all(single_file.parent().unwrap()).unwrap();
-    fs::write(&single_file, b"<SaveData><Strawberries>175</Strawberries></SaveData>").unwrap();
+    fs::write(
+        &single_file,
+        b"<SaveData><Strawberries>175</Strawberries></SaveData>",
+    )
+    .unwrap();
 
     let g_file = mgr
         .add_game("Celeste", &single_file, vec![], None)
@@ -131,7 +139,11 @@ fn test_blake3_deduplication_skips_unchanged_and_ignored_edits() {
         other => panic!("expected SkippedUnchanged on second backup, got {other:?}"),
     }
 
-    fs::write(save_dir.join("debug.log"), b"completely different log content").unwrap();
+    fs::write(
+        save_dir.join("debug.log"),
+        b"completely different log content",
+    )
+    .unwrap();
     fs::write(save_dir.join("new_temp.tmp"), b"new temp file").unwrap();
     fs::write(save_dir.join("cache/shaders/new.bin"), b"new shader").unwrap();
 
@@ -208,7 +220,10 @@ async fn test_rolling_backup_keeps_exact_max_backups_local_and_cloud() {
     mgr.restore_game_with_storage("hades", Some(&expected_kept[0]), None, None, None)
         .await
         .unwrap();
-    assert_eq!(fs::read_to_string(&save_file).unwrap(), "run-state-version-3");
+    assert_eq!(
+        fs::read_to_string(&save_file).unwrap(),
+        "run-state-version-3"
+    );
 }
 
 #[tokio::test]
@@ -230,7 +245,11 @@ async fn test_tar_zst_permissions_safe_restore_and_exdev_fallback_copy() {
     mgr.backup_game("stardew-valley").unwrap();
 
     fs::write(save_dir.join("profile.dat"), b"CORRUPTED_DATA").unwrap();
-    fs::write(save_dir.join("stray_file.txt"), b"should disappear on restore").unwrap();
+    fs::write(
+        save_dir.join("stray_file.txt"),
+        b"should disappear on restore",
+    )
+    .unwrap();
     fs::remove_file(save_dir.join("slot1/save.sav")).unwrap();
 
     let restore = mgr
@@ -433,7 +452,9 @@ async fn run_cross_machine_sync_scenario(cloud: &dyn CloudStorage) {
     let dir_a = machine_a.path().join("steam/bg3");
     create_complex_save_dir(&dir_a);
 
-    mgr_a.add_game("Terraria", &file_a, vec![], Some(5)).unwrap();
+    mgr_a
+        .add_game("Terraria", &file_a, vec![], Some(5))
+        .unwrap();
     mgr_a
         .add_game(
             "Baldurs Gate 3",
@@ -856,7 +877,9 @@ fn test_portable_setup_token_apply_merge_and_overwrite_0600() {
 
     let save_a = machine_a.path().join("elden.sav");
     fs::write(&save_a, b"er").unwrap();
-    mgr_a.add_game("Elden Ring", &save_a, vec![], Some(5)).unwrap();
+    mgr_a
+        .add_game("Elden Ring", &save_a, vec![], Some(5))
+        .unwrap();
     mgr_a
         .update_settings(AppSettings {
             language: Language::En,
@@ -964,7 +987,10 @@ async fn test_github_repo_quota_and_client_id_resolution() {
 
     assert_eq!(quota.repo_full_name, "meohunter/meosave-manager-vault");
     assert_eq!(quota.used_bytes, 25 * 1024 * 1024);
-    assert_eq!(quota.recommended_limit_bytes, GITHUB_RECOMMENDED_LIMIT_BYTES);
+    assert_eq!(
+        quota.recommended_limit_bytes,
+        GITHUB_RECOMMENDED_LIMIT_BYTES
+    );
     assert!((quota.used_mb() - 25.0).abs() < 0.01);
     assert!((quota.remaining_mb() - 999.0).abs() < 0.01);
     assert!((quota.usage_ratio() - (25.0 / 1024.0)).abs() < 0.001);
@@ -984,8 +1010,14 @@ async fn test_per_game_schedule_auto_sync_and_cloud_orphan_pruning() {
     mgr.add_game("Game A", &save_a, vec![], Some(2)).unwrap();
     mgr.add_game("Game B", &save_b, vec![], Some(2)).unwrap();
 
-    mgr.update_game_sync_and_schedule("game-a", Some(false), Some(6), true, Some("gamea.exe".into()))
-        .unwrap();
+    mgr.update_game_sync_and_schedule(
+        "game-a",
+        Some(false),
+        Some(6),
+        true,
+        Some("gamea.exe".into()),
+    )
+    .unwrap();
     mgr.update_game_sync_and_schedule("game-b", Some(true), Some(0), false, None)
         .unwrap();
 
@@ -1017,4 +1049,338 @@ async fn test_per_game_schedule_auto_sync_and_cloud_orphan_pruning() {
 
     let remote_files = cloud.list("vault/default/saves/game-a/").await.unwrap();
     assert_eq!(remote_files.len(), 2);
+}
+
+#[tokio::test]
+async fn test_opendal_s3_and_webdav_http_transport_installed_and_https_enforced() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Non-local cleartext HTTP endpoints must be rejected.
+    assert!(
+        OpendalStorage::s3("http://example.com", "auto", "b", "ak", "sk", None).is_err(),
+        "remote http:// S3 endpoint must be rejected"
+    );
+    assert!(
+        OpendalStorage::webdav("http://example.com/dav", "u", "p", None).is_err(),
+        "remote http:// WebDAV endpoint must be rejected"
+    );
+
+    // Localhost HTTP mock proves OpenDAL HTTP transport actually sends real HTTP requests (fixes F-01).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+        seen
+    });
+
+    let s3 = OpendalStorage::s3(
+        &format!("http://{addr}"),
+        "us-east-1",
+        "test-bucket",
+        "ak",
+        "sk",
+        None,
+    )
+    .unwrap();
+    let s3_err = s3.get("vault/default/manifest.json").await.unwrap_err();
+    assert!(
+        !s3_err
+            .to_string()
+            .contains("default HTTP transport is not installed"),
+        "S3 must have HTTP transport installed, got: {s3_err}"
+    );
+
+    let dav = OpendalStorage::webdav(&format!("http://{addr}"), "u", "p", None).unwrap();
+    let dav_err = dav.get("vault/default/manifest.json").await.unwrap_err();
+    assert!(
+        !dav_err
+            .to_string()
+            .contains("default HTTP transport is not installed"),
+        "WebDAV must have HTTP transport installed, got: {dav_err}"
+    );
+
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn test_extract_archive_blocks_tar_symlink_slip_and_strips_setuid() {
+    let dir = TempDir::new().unwrap();
+    let outside = dir.path().join("outside");
+    let dest = dir.path().join("dest");
+    fs::create_dir_all(&outside).unwrap();
+
+    // Craft a malicious .tar.zst archive with a symlink pointing outside + a file written through it.
+    let evil_archive = dir.path().join("evil.tar.zst");
+    {
+        let file = fs::File::create(&evil_archive).unwrap();
+        let encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
+        let mut builder = tar::Builder::new(encoder);
+
+        let mut link_hdr = tar::Header::new_gnu();
+        link_hdr.set_entry_type(tar::EntryType::Symlink);
+        link_hdr.set_size(0);
+        link_hdr.set_mode(0o777);
+        builder
+            .append_link(&mut link_hdr, "escape", &outside)
+            .unwrap();
+
+        let payload = b"PWNED";
+        let mut file_hdr = tar::Header::new_gnu();
+        file_hdr.set_entry_type(tar::EntryType::Regular);
+        file_hdr.set_size(payload.len() as u64);
+        file_hdr.set_mode(0o644);
+        builder
+            .append_data(&mut file_hdr, "escape/pwned.txt", &payload[..])
+            .unwrap();
+
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    let err = extract_archive(&evil_archive, &dest, true).unwrap_err();
+    assert!(matches!(err, SaveManagerError::Archive(_)));
+    assert!(!outside.join("pwned.txt").exists());
+
+    // Craft a regular archive with setuid bit 0o4755 and verify setuid is stripped to 0o0755.
+    let setuid_archive = dir.path().join("setuid.tar.zst");
+    {
+        let file = fs::File::create(&setuid_archive).unwrap();
+        let encoder = zstd::stream::write::Encoder::new(file, 3).unwrap();
+        let mut builder = tar::Builder::new(encoder);
+        let payload = b"binary";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mode(0o4755);
+        builder
+            .append_data(&mut hdr, "tool.bin", &payload[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let clean_dest = dir.path().join("clean_dest");
+    extract_archive(&setuid_archive, &clean_dest, true).unwrap();
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(clean_dest.join("tool.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o0755, "setuid/setgid bits must be stripped");
+    }
+}
+
+#[tokio::test]
+async fn test_path_traversal_and_zstd_bomb_rejected_in_token_and_vault() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    // 1. Path traversal in Setup Token game.id must be rejected at decode time.
+    let bad_json = br#"{"version":1,"games":[{"id":"../victim","name":"Evil","is_dir":true,"ignore_patterns":[],"max_backups":5}]}"#;
+    let comp = zstd::stream::encode_all(&bad_json[..], 3).unwrap();
+    let bad_tok = format!("SMCFG1P.{}", URL_SAFE_NO_PAD.encode(comp));
+    assert!(setup_token::decode_setup_token(&bad_tok, None).is_err());
+
+    // 2. Zstd decompression bomb (> 1 MiB) must be rejected without unbounded allocation.
+    let bomb_raw = vec![0u8; 4 * 1024 * 1024];
+    let bomb_comp = zstd::stream::encode_all(bomb_raw.as_slice(), 3).unwrap();
+    let bomb_tok = format!("SMCFG1P.{}", URL_SAFE_NO_PAD.encode(bomb_comp));
+    let bomb_err = setup_token::decode_setup_token(&bomb_tok, None).unwrap_err();
+    assert!(matches!(bomb_err, SaveManagerError::Archive(_)));
+
+    // 3. Path traversal in Cloud Manifest game id / backup filename must be rejected on fetch_manifest.
+    let cloud = OpendalStorage::memory().unwrap();
+    let malicious_manifest = br#"{
+        "version": 1,
+        "vault_name": "default",
+        "updated_at": "2026-12-06T00:00:00Z",
+        "games": {
+            "legit": {
+                "id": "legit",
+                "name": "Legit",
+                "is_dir": false,
+                "ignore_patterns": [],
+                "max_backups": 5,
+                "backups": [{
+                    "timestamp": "20261206T000000000Z",
+                    "hash": "abc",
+                    "size_bytes": 10,
+                    "filename": "../../../escape.tar.zst",
+                    "encrypted": false
+                }]
+            }
+        }
+    }"#;
+    cloud
+        .put("vault/default/manifest.json", malicious_manifest.to_vec())
+        .await
+        .unwrap();
+    assert!(vault::fetch_manifest(&cloud, "default").await.is_err());
+}
+
+#[test]
+fn test_concurrent_config_updates_zero_lost_updates_and_partial_backup_all_resilience() {
+    let home = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(home.path());
+
+    // 10 concurrent threads adding games simultaneously must persist all 10 games (fixes F-06).
+    let mut handles = Vec::new();
+    for i in 0..10 {
+        let p = paths.clone();
+        let save = home.path().join(format!("g{i}.sav"));
+        fs::write(&save, format!("state-{i}")).unwrap();
+        handles.push(std::thread::spawn(move || {
+            let mgr = SaveManager::with_paths(p);
+            mgr.add_game(&format!("Concurrent {i}"), &save, vec![], Some(3))
+                .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let mgr = SaveManager::with_paths(paths.clone());
+    assert_eq!(mgr.list_games().unwrap().len(), 10);
+
+    // Partial failure in backup_all must NOT drop Game 0's state or skip Game 2..9 (fixes F-07).
+    fs::remove_file(home.path().join("g1.sav")).unwrap();
+    let outcomes = mgr.backup_all().unwrap();
+    let created = outcomes
+        .iter()
+        .filter(|o| matches!(o, BackupOutcome::Created { .. }))
+        .count();
+    let failed = outcomes
+        .iter()
+        .filter(|o| matches!(o, BackupOutcome::Failed { .. }))
+        .count();
+    assert_eq!(created, 9);
+    assert_eq!(failed, 1);
+
+    let cfg = mgr.load_config().unwrap();
+    let with_hash = cfg.games.iter().filter(|g| g.last_hash.is_some()).count();
+    assert_eq!(with_hash, 9);
+}
+
+#[tokio::test]
+async fn test_push_vault_skips_redundant_manifest_write_and_preserves_old_on_put_failure() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingStorage {
+        inner: OpendalStorage,
+        manifest_puts: AtomicUsize,
+        fail_save_puts: AtomicBool,
+    }
+
+    #[async_trait]
+    impl CloudStorage for CountingStorage {
+        async fn put(&self, path: &str, data: Vec<u8>) -> meosave_manager_core::Result<()> {
+            if path.ends_with("manifest.json") {
+                self.manifest_puts.fetch_add(1, Ordering::SeqCst);
+            } else if self.fail_save_puts.load(Ordering::SeqCst) {
+                return Err(SaveManagerError::Cloud("injected upload failure".into()));
+            }
+            self.inner.put(path, data).await
+        }
+        async fn get(&self, path: &str) -> meosave_manager_core::Result<Vec<u8>> {
+            self.inner.get(path).await
+        }
+        async fn delete(&self, path: &str) -> meosave_manager_core::Result<()> {
+            self.inner.delete(path).await
+        }
+        async fn list(&self, prefix: &str) -> meosave_manager_core::Result<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+        async fn exists(&self, path: &str) -> meosave_manager_core::Result<bool> {
+            self.inner.exists(path).await
+        }
+        async fn test_connection(&self) -> meosave_manager_core::Result<()> {
+            self.inner.test_connection().await
+        }
+    }
+
+    let home = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(home.path());
+    let mgr = SaveManager::with_paths(paths.clone());
+    let save = home.path().join("s.sav");
+    fs::write(&save, b"v1").unwrap();
+    mgr.add_game("Solo", &save, vec![], Some(1)).unwrap();
+    mgr.backup_game("solo").unwrap();
+
+    let storage = CountingStorage {
+        inner: OpendalStorage::memory().unwrap(),
+        manifest_puts: AtomicUsize::new(0),
+        fail_save_puts: AtomicBool::new(false),
+    };
+
+    vault::push_vault(&paths, &storage, "default", None, None)
+        .await
+        .unwrap();
+    assert_eq!(storage.manifest_puts.load(Ordering::SeqCst), 1);
+
+    // Second push with zero changes must NOT write manifest.json again (prevents GitHub commit storm).
+    vault::push_vault(&paths, &storage, "default", None, None)
+        .await
+        .unwrap();
+    assert_eq!(storage.manifest_puts.load(Ordering::SeqCst), 1);
+
+    // When a new backup upload fails, the existing remote backup MUST still exist (upload-before-prune).
+    fs::write(&save, b"v2").unwrap();
+    mgr.backup_game("solo").unwrap();
+    storage.fail_save_puts.store(true, Ordering::SeqCst);
+    assert!(
+        vault::push_vault(&paths, &storage, "default", None, None)
+            .await
+            .is_err()
+    );
+    let remaining = storage.list("vault/default/saves/solo/").await.unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "previous remote backup must not be deleted when new upload fails"
+    );
+}
+
+#[test]
+fn test_vietnamese_unicode_slug_lookup_and_scheduler_escaping() {
+    let home = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(home.path());
+    let mgr = SaveManager::with_paths(paths);
+
+    let save = home.path().join("vn.sav");
+    fs::write(&save, b"vietnam").unwrap();
+    let entry = mgr
+        .add_game(
+            "Xin chào Đà Nẵng — Lập trình Tiếng Việt",
+            &save,
+            vec![],
+            None,
+        )
+        .unwrap();
+    assert_eq!(entry.id, "xin-chao-da-nang-lap-trinh-tieng-viet");
+
+    // Case-insensitive Vietnamese lookup (Đ vs đ) and NFD decomposed lookup both succeed.
+    assert!(
+        mgr.backup_game("xin chào đà nẵng — lập trình tiếng việt")
+            .is_ok()
+    );
+    let nfd = "Xin cha\u{0300}o \u{0110}a\u{0300} Na\u{0306}\u{0303}ng \u{2014} La\u{0323}\u{0302}p tri\u{0300}nh Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t";
+    assert!(mgr.backup_game(nfd).is_ok());
+
+    // Scheduler rejects newline injection and escapes `%` / spaces cleanly.
+    assert!(scheduler::generate_service_unit(Path::new("/tmp/bad\nExecStart=/bin/sh")).is_err());
+    let unit = scheduler::generate_service_unit(Path::new("/home/u/100% safe/meosave-manager-cli"))
+        .unwrap();
+    assert!(
+        unit.contains("ExecStart=\"/home/u/100%% safe/meosave-manager-cli\" backup --scheduled")
+    );
 }

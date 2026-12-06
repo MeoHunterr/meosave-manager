@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -6,14 +6,16 @@ use chrono::{Duration, Utc};
 use tempfile::Builder;
 
 use crate::archive::{create_archive, extract_archive};
-use crate::config::{load_config, save_config, slugify_game_id};
+use crate::config::{
+    load_config, normalize_unicode_key, save_config, slugify_game_id, update_config_locked,
+};
 use crate::error::{Result, SaveManagerError};
 use crate::hasher::compute_path_hash;
 use crate::model::{
     AppConfig, AppSettings, BackupVersion, DEFAULT_MAX_BACKUPS, GameEntry, VaultConfig,
     format_backup_timestamp, parse_timestamp_from_filename,
 };
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, validate_safe_id};
 use crate::storage::{CloudStorage, build_storage};
 use crate::vault::{self, VaultPullReport, VaultPushReport};
 
@@ -39,6 +41,10 @@ pub enum BackupOutcome {
     },
     SkippedUnlinked {
         game_id: String,
+    },
+    Failed {
+        game_id: String,
+        error: String,
     },
 }
 
@@ -82,16 +88,27 @@ impl SaveManager {
 
     /// Configure cloud vault backend and optional encryption settings.
     pub fn set_vault_config(&self, vault_cfg: VaultConfig) -> Result<()> {
-        let mut config = self.load_config()?;
-        config.vault = Some(vault_cfg);
-        self.save_config(&config)
+        validate_safe_id(&vault_cfg.vault_name, "vault_name")?;
+        update_config_locked(&self.paths, |config| {
+            config.vault = Some(vault_cfg);
+            Ok(())
+        })
+    }
+
+    /// Clear configured cloud vault while holding the config lock.
+    pub fn clear_vault_config(&self) -> Result<()> {
+        update_config_locked(&self.paths, |config| {
+            config.vault = None;
+            Ok(())
+        })
     }
 
     /// Persist application UI/behavior settings to `config.json` (0600 atomic write).
     pub fn update_settings(&self, settings: AppSettings) -> Result<()> {
-        let mut config = self.load_config()?;
-        config.settings = settings;
-        self.save_config(&config)
+        update_config_locked(&self.paths, |config| {
+            config.settings = settings;
+            Ok(())
+        })
     }
 
     /// Update editable metadata for an existing game (name, ignore patterns, max backups, Steam AppID, cover path).
@@ -104,47 +121,50 @@ impl SaveManager {
         steam_appid: Option<Option<u32>>,
         cover_path: Option<Option<PathBuf>>,
     ) -> Result<GameEntry> {
-        let mut config = self.load_config()?;
-        let idx = find_game_index(&config.games, selector)?;
+        if let Some(ref patterns) = ignore_patterns {
+            crate::hasher::build_ignore_matcher(patterns)?;
+        }
 
-        if let Some(name) = new_name {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                return Err(SaveManagerError::Config(
-                    "Game name must not be empty".to_string(),
-                ));
+        update_config_locked(&self.paths, |config| {
+            let idx = find_game_index(&config.games, selector)?;
+
+            if let Some(name) = new_name {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(SaveManagerError::Config(
+                        "Game name must not be empty".to_string(),
+                    ));
+                }
+                let trimmed_norm = normalize_unicode_key(trimmed);
+                if config
+                    .games
+                    .iter()
+                    .enumerate()
+                    .any(|(i, g)| i != idx && normalize_unicode_key(&g.name) == trimmed_norm)
+                {
+                    return Err(SaveManagerError::GameAlreadyExists(trimmed.to_string()));
+                }
+                config.games[idx].name = trimmed.to_string();
             }
-            if config
-                .games
-                .iter()
-                .enumerate()
-                .any(|(i, g)| i != idx && g.name.eq_ignore_ascii_case(trimmed))
-            {
-                return Err(SaveManagerError::GameAlreadyExists(trimmed.to_string()));
+
+            if let Some(patterns) = ignore_patterns {
+                config.games[idx].ignore_patterns = patterns;
             }
-            config.games[idx].name = trimmed.to_string();
-        }
 
-        if let Some(patterns) = ignore_patterns {
-            crate::hasher::build_ignore_matcher(&patterns)?;
-            config.games[idx].ignore_patterns = patterns;
-        }
+            if let Some(max_b) = max_backups {
+                config.games[idx].max_backups = max_b.max(1);
+            }
 
-        if let Some(max_b) = max_backups {
-            config.games[idx].max_backups = max_b.max(1);
-        }
+            if let Some(appid) = steam_appid {
+                config.games[idx].steam_appid = appid;
+            }
 
-        if let Some(appid) = steam_appid {
-            config.games[idx].steam_appid = appid;
-        }
+            if let Some(cover) = cover_path {
+                config.games[idx].cover_path = cover;
+            }
 
-        if let Some(cover) = cover_path {
-            config.games[idx].cover_path = cover;
-        }
-
-        let updated = config.games[idx].clone();
-        self.save_config(&config)?;
-        Ok(updated)
+            Ok(config.games[idx].clone())
+        })
     }
 
     /// Update per-game cloud auto-push, per-game backup schedule, and backup-on-exit settings.
@@ -156,17 +176,16 @@ impl SaveManager {
         backup_on_exit: bool,
         process_name: Option<String>,
     ) -> Result<GameEntry> {
-        let mut config = self.load_config()?;
-        let idx = find_game_index(&config.games, selector)?;
-        config.games[idx].auto_sync = auto_sync;
-        config.games[idx].schedule_interval_hours = schedule_interval_hours;
-        config.games[idx].backup_on_exit = backup_on_exit;
-        config.games[idx].process_name = process_name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let updated = config.games[idx].clone();
-        self.save_config(&config)?;
-        Ok(updated)
+        update_config_locked(&self.paths, |config| {
+            let idx = find_game_index(&config.games, selector)?;
+            config.games[idx].auto_sync = auto_sync;
+            config.games[idx].schedule_interval_hours = schedule_interval_hours;
+            config.games[idx].backup_on_exit = backup_on_exit;
+            config.games[idx].process_name = process_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok(config.games[idx].clone())
+        })
     }
 
     /// Resolve effective encryption passphrase from explicit override, env var `MEOSAVE_PASSPHRASE`
@@ -234,62 +253,64 @@ impl SaveManager {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
         };
+        let trimmed_norm = normalize_unicode_key(trimmed_name);
 
-        let mut config = self.load_config()?;
-        if config
-            .games
-            .iter()
-            .any(|g| g.name.eq_ignore_ascii_case(trimmed_name))
-        {
-            return Err(SaveManagerError::GameAlreadyExists(
-                trimmed_name.to_string(),
-            ));
-        }
-        if config
-            .games
-            .iter()
-            .any(|g| g.local_path.as_deref() == Some(canonical.as_path()))
-        {
-            return Err(SaveManagerError::GameAlreadyExists(format!(
-                "path already tracked: {}",
-                canonical.display()
-            )));
-        }
+        update_config_locked(&self.paths, |config| {
+            if config
+                .games
+                .iter()
+                .any(|g| normalize_unicode_key(&g.name) == trimmed_norm)
+            {
+                return Err(SaveManagerError::GameAlreadyExists(
+                    trimmed_name.to_string(),
+                ));
+            }
+            if config
+                .games
+                .iter()
+                .any(|g| g.local_path.as_deref() == Some(canonical.as_path()))
+            {
+                return Err(SaveManagerError::GameAlreadyExists(format!(
+                    "path already tracked: {}",
+                    canonical.display()
+                )));
+            }
 
-        let existing_ids: Vec<String> = config.games.iter().map(|g| g.id.clone()).collect();
-        let id = slugify_game_id(trimmed_name, &existing_ids);
+            let existing_ids: Vec<String> = config.games.iter().map(|g| g.id.clone()).collect();
+            let id = slugify_game_id(trimmed_name, &existing_ids);
 
-        let entry = GameEntry {
-            id,
-            name: trimmed_name.to_string(),
-            local_path: Some(canonical),
-            is_dir,
-            file_name,
-            ignore_patterns,
-            max_backups: max_backups.unwrap_or(DEFAULT_MAX_BACKUPS).max(1),
-            last_hash: None,
-            last_backup_at: None,
-            steam_appid: None,
-            cover_path: None,
-            auto_sync: None,
-            schedule_interval_hours: None,
-            backup_on_exit: false,
-            process_name: None,
-        };
+            let entry = GameEntry {
+                id,
+                name: trimmed_name.to_string(),
+                local_path: Some(canonical),
+                is_dir,
+                file_name,
+                ignore_patterns,
+                max_backups: max_backups.unwrap_or(DEFAULT_MAX_BACKUPS).max(1),
+                last_hash: None,
+                last_backup_at: None,
+                steam_appid: None,
+                cover_path: None,
+                auto_sync: None,
+                schedule_interval_hours: None,
+                backup_on_exit: false,
+                process_name: None,
+            };
 
-        config.games.push(entry.clone());
-        self.save_config(&config)?;
-        Ok(entry)
+            config.games.push(entry.clone());
+            Ok(entry)
+        })
     }
 
     /// Remove a tracked game by ID or name, optionally deleting its local backup directory.
     pub fn remove_game(&self, selector: &str, delete_backups: bool) -> Result<GameEntry> {
-        let mut config = self.load_config()?;
-        let idx = find_game_index(&config.games, selector)?;
-        let removed = config.games.remove(idx);
-        self.save_config(&config)?;
+        let removed = update_config_locked(&self.paths, |config| {
+            let idx = find_game_index(&config.games, selector)?;
+            Ok(config.games.remove(idx))
+        })?;
 
         if delete_backups {
+            validate_safe_id(&removed.id, "game id")?;
             let dir = self.paths.game_backups_dir(&removed.id);
             if dir.exists() {
                 fs::remove_dir_all(dir)?;
@@ -314,83 +335,95 @@ impl SaveManager {
 
     /// Link (or re-link) a game (especially an `unlinked` game pulled from a cloud vault) to a new local path.
     pub fn link_game(&self, selector: &str, new_path: &Path) -> Result<GameEntry> {
-        let mut config = self.load_config()?;
-        let idx = find_game_index(&config.games, selector)?;
-
         let abs_path = if new_path.is_absolute() {
             new_path.to_path_buf()
         } else {
             std::env::current_dir()?.join(new_path)
         };
 
-        let is_dir = config.games[idx].is_dir;
-        if abs_path.exists() {
-            if is_dir && !abs_path.is_dir() {
-                return Err(SaveManagerError::InvalidPath {
-                    path: abs_path,
-                    reason: "game expects a directory path, but target is a file".to_string(),
-                });
+        update_config_locked(&self.paths, |config| {
+            let idx = find_game_index(&config.games, selector)?;
+            let is_dir = config.games[idx].is_dir;
+            if abs_path.exists() {
+                if is_dir && !abs_path.is_dir() {
+                    return Err(SaveManagerError::InvalidPath {
+                        path: abs_path,
+                        reason: "game expects a directory path, but target is a file".to_string(),
+                    });
+                }
+                if !is_dir && !abs_path.is_file() {
+                    return Err(SaveManagerError::InvalidPath {
+                        path: abs_path,
+                        reason: "game expects a file path, but target is a directory".to_string(),
+                    });
+                }
             }
-            if !is_dir && !abs_path.is_file() {
-                return Err(SaveManagerError::InvalidPath {
-                    path: abs_path,
-                    reason: "game expects a file path, but target is a directory".to_string(),
-                });
-            }
-        }
 
-        config.games[idx].local_path = Some(abs_path);
-        let updated = config.games[idx].clone();
-        self.save_config(&config)?;
-        Ok(updated)
+            config.games[idx].local_path = Some(abs_path);
+            Ok(config.games[idx].clone())
+        })
     }
 
     /// Create a local backup for a single game, using BLAKE3 deduplication and rolling retention.
     pub fn backup_game(&self, selector: &str) -> Result<BackupOutcome> {
-        let mut config = self.load_config()?;
-        let idx = find_game_index(&config.games, selector)?;
-        let outcome = self.backup_game_entry(&mut config.games[idx])?;
-        self.save_config(&config)?;
-        Ok(outcome)
+        update_config_locked(&self.paths, |config| {
+            let idx = find_game_index(&config.games, selector)?;
+            self.backup_game_entry(&mut config.games[idx])
+        })
     }
 
-    /// Back up all linked games locally. Unlinked games are gracefully skipped.
+    /// Back up all linked games locally. Unlinked games are skipped and individual failures
+    /// are recorded as `BackupOutcome::Failed` without aborting or losing updates for other games.
     pub fn backup_all(&self) -> Result<Vec<BackupOutcome>> {
-        let mut config = self.load_config()?;
-        let mut outcomes = Vec::with_capacity(config.games.len());
-        for game in &mut config.games {
-            if !game.is_linked() {
-                outcomes.push(BackupOutcome::SkippedUnlinked {
-                    game_id: game.id.clone(),
-                });
-                continue;
+        update_config_locked(&self.paths, |config| {
+            let mut outcomes = Vec::with_capacity(config.games.len());
+            for game in &mut config.games {
+                if !game.is_linked() {
+                    outcomes.push(BackupOutcome::SkippedUnlinked {
+                        game_id: game.id.clone(),
+                    });
+                    continue;
+                }
+                let outcome = match self.backup_game_entry(game) {
+                    Ok(o) => o,
+                    Err(e) => BackupOutcome::Failed {
+                        game_id: game.id.clone(),
+                        error: e.to_string(),
+                    },
+                };
+                outcomes.push(outcome);
             }
-            outcomes.push(self.backup_game_entry(game)?);
-        }
-        self.save_config(&config)?;
-        Ok(outcomes)
+            Ok(outcomes)
+        })
     }
 
     /// Back up linked games that are due according to their per-game schedule (or global schedule).
-    /// Returns `(outcome, should_auto_sync)` for each processed game.
+    /// Returns `(outcome, should_auto_sync)` for each processed game; failures never abort remaining games.
     pub fn backup_scheduled(&self) -> Result<Vec<(BackupOutcome, bool)>> {
-        let mut config = self.load_config()?;
-        let global_auto_sync = config.settings.auto_sync_on_manual_backup;
-        let now = Utc::now();
-        let mut results = Vec::new();
-        for game in &mut config.games {
-            if !game.is_linked() || !game.is_due_for_scheduled_backup(now) {
-                continue;
+        update_config_locked(&self.paths, |config| {
+            let global_auto_sync = config.settings.auto_sync_on_manual_backup;
+            let now = Utc::now();
+            let mut results = Vec::new();
+            for game in &mut config.games {
+                if !game.is_linked() || !game.is_due_for_scheduled_backup(now) {
+                    continue;
+                }
+                let should_sync = game.effective_auto_sync(global_auto_sync);
+                let outcome = match self.backup_game_entry(game) {
+                    Ok(o) => o,
+                    Err(e) => BackupOutcome::Failed {
+                        game_id: game.id.clone(),
+                        error: e.to_string(),
+                    },
+                };
+                results.push((outcome, should_sync));
             }
-            let should_sync = game.effective_auto_sync(global_auto_sync);
-            let outcome = self.backup_game_entry(game)?;
-            results.push((outcome, should_sync));
-        }
-        self.save_config(&config)?;
-        Ok(results)
+            Ok(results)
+        })
     }
 
     fn backup_game_entry(&self, game: &mut GameEntry) -> Result<BackupOutcome> {
+        validate_safe_id(&game.id, "game id")?;
         let local_path = game
             .local_path
             .clone()
@@ -404,43 +437,50 @@ impl SaveManager {
             });
         }
 
-        let mut local_versions = load_local_index(&self.paths, &game.id)?;
-        let now = next_monotonic_utc(&local_versions);
-        let timestamp = format_backup_timestamp(now);
-        let filename = format!("{timestamp}.tar.zst");
-
         let backups_dir = self.paths.game_backups_dir(&game.id);
         fs::create_dir_all(&backups_dir)?;
-        let archive_path = backups_dir.join(&filename);
 
-        let size_bytes = create_archive(&local_path, game.is_dir, &game.ignore_patterns, &archive_path)?;
+        let (version, archive_path, pruned_local, now) =
+            with_local_index_lock(&self.paths, &game.id, |local_versions| {
+                let now = next_monotonic_utc(local_versions);
+                let timestamp = format_backup_timestamp(now);
+                let filename = format!("{timestamp}.tar.zst");
+                let archive_path = backups_dir.join(&filename);
 
-        let version = BackupVersion {
-            timestamp,
-            hash: hash.clone(),
-            size_bytes,
-            filename,
-            encrypted: false,
-        };
+                let size_bytes = create_archive(
+                    &local_path,
+                    game.is_dir,
+                    &game.ignore_patterns,
+                    &archive_path,
+                )?;
 
-        local_versions.push(version.clone());
-        local_versions.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+                let version = BackupVersion {
+                    timestamp,
+                    hash: hash.clone(),
+                    size_bytes,
+                    filename,
+                    encrypted: false,
+                };
 
-        let max_keep = game.max_backups.max(1);
-        let mut pruned_local = 0usize;
-        if local_versions.len() > max_keep {
-            let excess = local_versions.len() - max_keep;
-            let removed: Vec<BackupVersion> = local_versions.drain(..excess).collect();
-            for old in removed {
-                let old_path = backups_dir.join(&old.filename);
-                if old_path.exists() {
-                    let _ = fs::remove_file(old_path);
+                local_versions.push(version.clone());
+                local_versions.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+
+                let max_keep = game.max_backups.max(1);
+                let mut pruned_local = 0usize;
+                if local_versions.len() > max_keep {
+                    let excess = local_versions.len() - max_keep;
+                    let removed: Vec<BackupVersion> = local_versions.drain(..excess).collect();
+                    for old in removed {
+                        let old_path = backups_dir.join(&old.filename);
+                        if old_path.exists() {
+                            let _ = fs::remove_file(old_path);
+                        }
+                        pruned_local += 1;
+                    }
                 }
-                pruned_local += 1;
-            }
-        }
 
-        save_local_index(&self.paths, &game.id, &local_versions)?;
+                Ok((version, archive_path, pruned_local, now))
+            })?;
 
         game.last_hash = Some(hash);
         game.last_backup_at = Some(now);
@@ -463,7 +503,7 @@ impl SaveManager {
         vault_name: Option<&str>,
         passphrase: Option<&str>,
     ) -> Result<RestoreOutcome> {
-        let mut config = self.load_config()?;
+        let config = self.load_config()?;
         let idx = find_game_index(&config.games, selector)?;
         let game = config.games[idx].clone();
 
@@ -577,27 +617,41 @@ impl SaveManager {
             }
         };
 
-        // Safe Restore: snapshot existing target save data into dedicated `safety-snapshots/` dir before overwriting.
-        let safety_snapshot = if target_path.exists() {
-            let snap_dir = self.paths.safety_snapshots_dir(&game.id);
-            fs::create_dir_all(&snap_dir)?;
-            let snap_ts = format_backup_timestamp(Utc::now());
-            let snap_path = snap_dir.join(format!("pre-restore-{snap_ts}.tar.zst"));
-            // Snapshot everything currently present (no ignore patterns) so nothing is lost on mistaken restore.
-            create_archive(&target_path, game.is_dir, &[], &snap_path)?;
-            Some(snap_path)
-        } else {
-            None
-        };
+        // Offload blocking snapshot creation, tar.zst extraction, and BLAKE3 hashing to blocking pool.
+        let paths_clone = self.paths.clone();
+        let game_id_clone = game.id.clone();
+        let target_clone = target_path.clone();
+        let archive_clone = archive_path.clone();
+        let is_dir = game.is_dir;
+        let ignore_patterns = game.ignore_patterns.clone();
 
-        // Extract archive with sibling staging directory and EXDEV fallback.
-        extract_archive(&archive_path, &target_path, game.is_dir)?;
+        let (safety_snapshot, restored_hash) = tokio::task::spawn_blocking(move || {
+            let safety_snapshot = if target_clone.exists() {
+                let snap_dir = paths_clone.safety_snapshots_dir(&game_id_clone);
+                fs::create_dir_all(&snap_dir)?;
+                let snap_ts = format_backup_timestamp(Utc::now());
+                let snap_path = snap_dir.join(format!("pre-restore-{snap_ts}.tar.zst"));
+                create_archive(&target_clone, is_dir, &[], &snap_path)?;
+                Some(snap_path)
+            } else {
+                None
+            };
 
-        if let Ok(restored_hash) =
-            compute_path_hash(&target_path, game.is_dir, &game.ignore_patterns)
-        {
-            config.games[idx].last_hash = Some(restored_hash);
-            self.save_config(&config)?;
+            extract_archive(&archive_clone, &target_clone, is_dir)?;
+            let restored_hash = compute_path_hash(&target_clone, is_dir, &ignore_patterns).ok();
+            Ok::<_, SaveManagerError>((safety_snapshot, restored_hash))
+        })
+        .await
+        .map_err(|e| SaveManagerError::Archive(format!("Background restore task failed: {e}")))??;
+
+        if let Some(hash) = restored_hash {
+            let game_id_for_update = game.id.clone();
+            update_config_locked(&self.paths, |cfg| {
+                if let Some(entry) = cfg.games.iter_mut().find(|g| g.id == game_id_for_update) {
+                    entry.last_hash = Some(hash);
+                }
+                Ok(())
+            })?;
         }
 
         Ok(RestoreOutcome {
@@ -662,7 +716,7 @@ impl SaveManager {
         &self,
         vault_name_override: Option<&str>,
     ) -> Result<VaultPullReport> {
-        let mut config = self.load_config()?;
+        let config = self.load_config()?;
         let vault_cfg = config
             .vault
             .clone()
@@ -670,16 +724,19 @@ impl SaveManager {
         let target_vault = vault_name_override
             .map(ToString::to_string)
             .unwrap_or_else(|| vault_cfg.vault_name.clone());
+        validate_safe_id(&target_vault, "vault_name")?;
 
         let storage = build_storage(&vault_cfg.backend)?;
         let report = vault::pull_vault(&self.paths, storage.as_ref(), &target_vault).await?;
 
-        // Update configured vault name if user explicitly selected another discovered vault.
-        if let Some(ref mut v) = config.vault
-            && v.vault_name != target_vault
-        {
-            v.vault_name = target_vault;
-            self.save_config(&config)?;
+        if vault_cfg.vault_name != target_vault {
+            let tv = target_vault.clone();
+            update_config_locked(&self.paths, |cfg| {
+                if let Some(ref mut v) = cfg.vault {
+                    v.vault_name = tv;
+                }
+                Ok(())
+            })?;
         }
 
         Ok(report)
@@ -703,9 +760,10 @@ impl SaveManager {
 }
 
 fn find_game_index(games: &[GameEntry], selector: &str) -> Result<usize> {
+    let sel_norm = normalize_unicode_key(selector);
     games
         .iter()
-        .position(|g| g.id == selector || g.name.eq_ignore_ascii_case(selector))
+        .position(|g| g.id == selector || normalize_unicode_key(&g.name) == sel_norm)
         .ok_or_else(|| SaveManagerError::GameNotFound(selector.to_string()))
 }
 
@@ -718,6 +776,42 @@ fn next_monotonic_utc(existing: &[BackupVersion]) -> chrono::DateTime<Utc> {
         }
     }
     now
+}
+
+fn with_local_index_lock<T>(
+    paths: &AppPaths,
+    game_id: &str,
+    f: impl FnOnce(&mut Vec<BackupVersion>) -> Result<T>,
+) -> Result<T> {
+    validate_safe_id(game_id, "game id")?;
+    let dir = paths.game_backups_dir(game_id);
+    fs::create_dir_all(&dir)?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".index.lock"))?;
+    lock_file.lock()?;
+
+    let mut versions = load_local_index(paths, game_id)?;
+    let res = f(&mut versions)?;
+    save_local_index(paths, game_id, &versions)?;
+    Ok(res)
+}
+
+pub(crate) fn upsert_local_index_entry(
+    paths: &AppPaths,
+    game_id: &str,
+    entry: BackupVersion,
+) -> Result<()> {
+    with_local_index_lock(paths, game_id, |versions| {
+        if !versions.iter().any(|b| b.timestamp == entry.timestamp) {
+            versions.push(entry);
+            versions.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        }
+        Ok(())
+    })
 }
 
 /// Load and reconcile local backup metadata for `game_id`.

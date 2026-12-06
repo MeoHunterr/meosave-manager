@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, TextureId};
+use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use image::imageops::FilterType;
 use meosave_manager_core::GameSummary;
 
@@ -12,6 +12,7 @@ struct CachedTextures {
     path: PathBuf,
     banner: Option<TextureHandle>,
     thumb: Option<TextureHandle>,
+    failed: bool,
 }
 
 /// Minimal texture cache holding only GPU `TextureHandle`s (no duplicate raw file bytes in RAM).
@@ -56,32 +57,40 @@ impl CoverCache {
     }
 
     fn ensure_loaded(&mut self, ctx: &egui::Context, game_id: &str, path: &Path, need_thumb: bool) {
-        let path_changed = self
-            .entries
-            .get(game_id)
-            .is_some_and(|e| e.path != path);
+        let path_changed = self.entries.get(game_id).is_some_and(|e| e.path != path);
         if path_changed {
             self.entries.remove(game_id);
         }
 
-        let already_ready = self.entries.get(game_id).is_some_and(|e| {
-            if need_thumb {
-                e.thumb.is_some()
-            } else {
-                e.banner.is_some()
-            }
+        let already_resolved = self.entries.get(game_id).is_some_and(|e| {
+            e.failed
+                || if need_thumb {
+                    e.thumb.is_some()
+                } else {
+                    e.banner.is_some()
+                }
         });
-        if already_ready {
+        if already_resolved {
             return;
         }
 
-        let Ok(raw) = std::fs::read(path) else {
+        let decoded = std::fs::read(path)
+            .ok()
+            .and_then(|raw| image::load_from_memory(&raw).ok());
+
+        let Some(img) = decoded else {
+            // Remember failed decode for this path so we do not re-read corrupted files every frame.
+            self.entries.insert(
+                game_id.to_string(),
+                CachedTextures {
+                    path: path.to_path_buf(),
+                    banner: None,
+                    thumb: None,
+                    failed: true,
+                },
+            );
             return;
         };
-        let Ok(img) = image::load_from_memory(&raw) else {
-            return;
-        };
-        drop(raw);
 
         let entry = self
             .entries
@@ -90,6 +99,7 @@ impl CoverCache {
                 path: path.to_path_buf(),
                 banner: None,
                 thumb: None,
+                failed: false,
             });
 
         if !need_thumb && entry.banner.is_none() {

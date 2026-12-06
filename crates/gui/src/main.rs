@@ -5,6 +5,7 @@ mod guides;
 mod i18n;
 mod state;
 mod theme;
+mod views;
 mod worker;
 
 use eframe::egui;

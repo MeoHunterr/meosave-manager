@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -54,13 +54,17 @@ pub fn create_archive(
                     reason: "expected a regular file".to_string(),
                 });
             }
-            let file_name = src.file_name().ok_or_else(|| SaveManagerError::InvalidPath {
-                path: src.to_path_buf(),
-                reason: "file has no filename".to_string(),
-            })?;
+            let file_name = src
+                .file_name()
+                .ok_or_else(|| SaveManagerError::InvalidPath {
+                    path: src.to_path_buf(),
+                    reason: "file has no filename".to_string(),
+                })?;
             tar_builder
                 .append_path_with_name(src, file_name)
-                .map_err(|e| SaveManagerError::Archive(format!("Failed adding file to tar: {e}")))?;
+                .map_err(|e| {
+                    SaveManagerError::Archive(format!("Failed adding file to tar: {e}"))
+                })?;
         } else {
             if !src.is_dir() {
                 return Err(SaveManagerError::InvalidPath {
@@ -80,22 +84,24 @@ pub fn create_archive(
                         ))
                     })?;
                 } else {
-                    tar_builder.append_path_with_name(&full, &rel).map_err(|e| {
-                        SaveManagerError::Archive(format!(
-                            "Failed adding entry '{}' to tar: {e}",
-                            rel.display()
-                        ))
-                    })?;
+                    tar_builder
+                        .append_path_with_name(&full, &rel)
+                        .map_err(|e| {
+                            SaveManagerError::Archive(format!(
+                                "Failed adding entry '{}' to tar: {e}",
+                                rel.display()
+                            ))
+                        })?;
                 }
             }
         }
 
-        let encoder = tar_builder
-            .into_inner()
-            .map_err(|e| SaveManagerError::Archive(format!("Failed finalizing tar archive: {e}")))?;
-        let mut file = encoder
-            .finish()
-            .map_err(|e| SaveManagerError::Archive(format!("Failed finalizing zstd stream: {e}")))?;
+        let encoder = tar_builder.into_inner().map_err(|e| {
+            SaveManagerError::Archive(format!("Failed finalizing tar archive: {e}"))
+        })?;
+        let mut file = encoder.finish().map_err(|e| {
+            SaveManagerError::Archive(format!("Failed finalizing zstd stream: {e}"))
+        })?;
         file.flush()?;
         file.sync_all()?;
     }
@@ -122,7 +128,10 @@ pub fn extract_archive(archive_path: &Path, dest: &Path, is_dir: bool) -> Result
 }
 
 fn extract_dir_archive(archive_path: &Path, dest: &Path) -> Result<()> {
-    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     // Stage in the SAME parent directory so atomic `rename` stays on the same mount point (avoids EXDEV).
@@ -166,7 +175,10 @@ fn extract_dir_archive(archive_path: &Path, dest: &Path) -> Result<()> {
 }
 
 fn extract_single_file_archive(archive_path: &Path, dest: &Path) -> Result<()> {
-    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     let file = File::open(archive_path)?;
@@ -200,7 +212,7 @@ fn extract_single_file_archive(archive_path: &Path, dest: &Path) -> Result<()> {
 
             #[cfg(unix)]
             if let Some(m) = mode {
-                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(m & 0o7777))?;
+                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(m & 0o0777))?;
             }
 
             let tmp_path = tmp.into_temp_path();
@@ -250,22 +262,44 @@ fn unpack_tar_zst_into(archive_path: &Path, target_dir: &Path) -> Result<()> {
         let entry_type = entry.header().entry_type();
 
         if entry_type.is_dir() {
+            ensure_no_symlink_ancestors(target_dir, &rel_path)?;
             fs::create_dir_all(&out_path)?;
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode() {
-                deferred_dir_modes.push((out_path, mode & 0o7777));
+                deferred_dir_modes.push((out_path, mode & 0o0777));
             }
-        } else {
+        } else if entry_type.is_file() {
+            ensure_no_symlink_ancestors(target_dir, &rel_path)?;
             if let Some(p) = out_path.parent() {
                 fs::create_dir_all(p)?;
             }
-            entry.unpack(&out_path).map_err(|e| {
+            let mut out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(|e| {
+                    SaveManagerError::Archive(format!(
+                        "Failed creating unpacked file '{}': {e}",
+                        rel_path.display()
+                    ))
+                })?;
+            std::io::copy(&mut entry, &mut out_file).map_err(|e| {
                 SaveManagerError::Archive(format!(
                     "Failed unpacking '{}' to '{}': {e}",
                     rel_path.display(),
                     out_path.display()
                 ))
             })?;
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o0777))?;
+            }
+        } else {
+            return Err(SaveManagerError::Archive(format!(
+                "Disallowed archive entry type ({:?}) for '{}': symlinks, hardlinks, and special devices are rejected",
+                entry_type,
+                rel_path.display()
+            )));
         }
     }
 
@@ -277,6 +311,24 @@ fn unpack_tar_zst_into(archive_path: &Path, target_dir: &Path) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn ensure_no_symlink_ancestors(root: &Path, rel_path: &Path) -> Result<()> {
+    let mut cursor = root.to_path_buf();
+    for comp in rel_path.components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cursor)
+                && meta.file_type().is_symlink()
+            {
+                return Err(SaveManagerError::Archive(format!(
+                    "Symlink detected in extraction path: {}",
+                    rel_path.display()
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -302,7 +354,7 @@ pub fn move_path_with_exdev_fallback(src: &Path, dst: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(err) if is_exdev(&err) => {
             copy_path_recursive(src, dst)?;
-            if src.is_dir() {
+            if fs::symlink_metadata(src)?.is_dir() {
                 fs::remove_dir_all(src)?;
             } else {
                 fs::remove_file(src)?;

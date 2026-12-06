@@ -27,8 +27,7 @@ impl StorageMetrics {
 /// Compute local storage breakdown across `backups/`, `safety-snapshots/`, and `covers/`.
 pub fn compute_storage_metrics(paths: &AppPaths) -> Result<StorageMetrics> {
     let total_games = load_config(paths).map(|c| c.games.len()).unwrap_or(0);
-    let (backups_bytes, total_backup_files) =
-        dir_stats(&paths.backups_root(), Some(".tar.zst"));
+    let (backups_bytes, total_backup_files) = dir_stats(&paths.backups_root(), Some(".tar.zst"));
     let (safety_snapshots_bytes, safety_snapshot_files) =
         dir_stats(&paths.safety_snapshots_root(), Some(".tar.zst"));
     let (covers_bytes, cover_files) = dir_stats(&paths.covers_dir(), None);
@@ -158,7 +157,8 @@ mod tests {
 
     #[test]
     fn parses_vm_rss_kb_to_bytes() {
-        let sample = "Name:\tmeosave-manager-gui\nVmPeak:\t  123456 kB\nVmRSS:\t   42100 kB\nThreads:\t4\n";
+        let sample =
+            "Name:\tmeosave-manager-gui\nVmPeak:\t  123456 kB\nVmRSS:\t   42100 kB\nThreads:\t4\n";
         assert_eq!(parse_vm_rss_from_status(sample), Some(42_100 * 1024));
         assert_eq!(parse_vm_rss_from_status("Name:\tfoo\n"), None);
     }
